@@ -2,5 +2,5 @@
   "identifier": "default",
   "description": "Ana pencere için varsayılan yetkiler",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "dialog:default"]
 }

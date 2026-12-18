@@ -31,7 +31,18 @@ npm run tauri build   # kurulum paketi üretir
 
 Renkler `src/index.css` içindeki `@theme` bloğunda `--color-base`, `--color-card`, `--color-line` olarak tanımlıdır.
 
+## Ayarlar
+
+Seçilen `mods/` yolu `%APPDATA%\com.modsyncer.app\settings.json` dosyasında saklanır.
+
+İlk açılışta şu konumlar sırayla kontrol edilir ve bulunan ilk klasör önerilir:
+
+1. `%APPDATA%\.minecraft\mods`
+2. `%APPDATA%\.minecraft`
+3. `%USERPROFILE%\.minecraft\mods`
+
 ## Durum
 
 - [x] Adım 1: Temel iskelet + koyu tema
-- [ ] Adım 2: `mods/` klasörü seçimi
+- [x] Adım 2: `mods/` klasörü seçimi + kalıcı kayıt
+- [ ] Adım 3: `manifest.json` karşılaştırma ve eşitleme

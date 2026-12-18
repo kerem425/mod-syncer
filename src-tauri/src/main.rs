@@ -1,8 +1,70 @@
 // Sürüm derlemelerinde konsol penceresini gizle
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::fs;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager};
+
+/// Uygulama ayarları: config klasöründeki settings.json içinde tutulur.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    #[serde(default)]
+    mods_path: Option<String>,
+}
+
+fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("settings.json"))
+}
+
+#[tauri::command]
+fn load_settings(app: AppHandle) -> Result<Settings, String> {
+    let file = settings_file(&app)?;
+    if !file.exists() {
+        return Ok(Settings::default());
+    }
+    let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    let file = settings_file(&app)?;
+    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    fs::write(&file, text).map_err(|e| e.to_string())
+}
+
+/// Yaygın kurulum konumlarını sırayla kontrol eder, ilk bulunanı döndürür.
+#[tauri::command]
+fn detect_mods_dir(app: AppHandle) -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(roaming) = app.path().data_dir() {
+        candidates.push(roaming.join(".minecraft").join("mods"));
+        candidates.push(roaming.join(".minecraft"));
+    }
+    if let Ok(home) = app.path().home_dir() {
+        candidates.push(home.join(".minecraft").join("mods"));
+    }
+
+    candidates
+        .into_iter()
+        .find(|path| path.is_dir())
+        .map(|path| path.to_string_lossy().to_string())
+}
+
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            load_settings,
+            save_settings,
+            detect_mods_dir
+        ])
         .run(tauri::generate_context!())
         .expect("Mod Syncer başlatılırken hata oluştu");
 }
