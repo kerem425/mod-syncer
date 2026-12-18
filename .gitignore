@@ -1,0 +1,29 @@
+# Bağımlılıklar
+node_modules/
+
+# Build çıktıları
+dist/
+dist-ssr/
+build/
+coverage/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Ortam dosyaları
+.env
+.env.*
+!.env.example
+
+# Günlükler
+*.log
+npm-debug.log*
+
+# Editör / işletim sistemi
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.local

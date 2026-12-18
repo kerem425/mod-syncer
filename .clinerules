@@ -1,0 +1,20 @@
+# Proje: Minecraft Mod Syncer (Koyu Tema)
+
+## Amaç
+Orijinal ve korsan (launcher bağımsız) Minecraft kullanıcıları için tek tıkla `mods/` klasörünü `manifest.json` ile eşitleyen, koyu temalı, sade, hızlı ve modern masaüstü uygulaması.
+
+## Tasarım ve Teknik Kurallar
+- Tema: Koyu (`#0B0F17` zemin, `#121826` kartlar, `#1F2937` ince çizgiler).
+- Sadece gerekli olanı yaz, gereksiz soyutlama ve ağır kütüphane ekleme.
+- Launcher girişi/kimlik doğrulama YOK; sadece kullanıcının seçtiği `mods/` klasörü ile çalışır.
+- Arayüz dili tamamen Türkçe.
+
+## Çalışma Disiplini (Zorunlu)
+1. Geliştirmeyi tek seferde değil, sadece istenen adım/faz kapsamında küçük parçalar halinde yap.
+2. Her adım bittiğinde kullanıcıya kısa ve net bir Türkçe özet ver:
+   - Ne yapıldı / hangi dosyalar değişti
+   - Nasıl test edilir
+   - Bir sonraki adım önerisi
+3. Her adım tamamlanıp çalıştığı doğrulandıktan sonra değişiklikleri Git'e commit et:
+   - Anlamlı, kısa bir commit mesajı kullan (ör: `feat: manifest hash karşılaştırma modülü eklendi`).
+   - Kullanıcı açıkça istemedikçe `push` yapma veya sadece onay sonrası pushla.
