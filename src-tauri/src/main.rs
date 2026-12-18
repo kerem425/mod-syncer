@@ -2,12 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod manifest;
+mod sync;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use manifest::CompareResult;
 
@@ -86,6 +88,45 @@ async fn compare_sample(mods_dir: String) -> Result<CompareResult, String> {
     .map_err(|e| format!("karşılaştırma iptal edildi: {e}"))?
 }
 
+/// Diff'e göre mods klasörünü eşitler: `added`/`updated` indirilir, `removed` yalnızca
+/// `delete_removed` onaylıysa silinir. İlerleme `sync-progress` event'i ile yayınlanır.
+/// `manifest_path: None` ise projeye gömülü örnek manifest kullanılır.
+#[tauri::command]
+async fn sync_mods(
+    app: AppHandle,
+    mods_dir: String,
+    manifest_path: Option<String>,
+    delete_removed: bool,
+) -> Result<sync::SyncSummary, String> {
+    let manifest = match manifest_path {
+        Some(path) => manifest::read_manifest(Path::new(&path))?,
+        None => manifest::parse_manifest(manifest::SAMPLE_MANIFEST)?,
+    };
+
+    // Aynı anda tek eşitleme; düşünce RUNNING bayrağı geri bırakılır
+    let _guard = sync::RunGuard::acquire()?;
+
+    let emitter = app.clone();
+    let progress = move |update: sync::SyncProgress| {
+        let _ = emitter.emit(sync::PROGRESS_EVENT, update);
+    };
+
+    sync::sync_mods_core(
+        Path::new(&mods_dir),
+        &manifest,
+        delete_removed,
+        &sync::CANCEL,
+        &progress,
+    )
+    .await
+}
+
+/// Devam eden eşitlemeyi iptal eder (indirme döngüsü en kısa sürede durur, .part silinir).
+#[tauri::command]
+fn cancel_sync() {
+    sync::CANCEL.store(true, Ordering::SeqCst);
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -94,7 +135,9 @@ fn main() {
             save_settings,
             detect_mods_dir,
             compare_mods,
-            compare_sample
+            compare_sample,
+            sync_mods,
+            cancel_sync
         ])
         .run(tauri::generate_context!())
         .expect("Mod Syncer başlatılırken hata oluştu");

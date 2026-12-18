@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 
 type Settings = {
@@ -27,6 +28,28 @@ type CompareResult = {
   diff: Diff;
 };
 
+type SyncStage = "download" | "verify" | "delete" | "done";
+
+type SyncProgress = {
+  stage: SyncStage;
+  fileName: string;
+  index: number;
+  totalFiles: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+};
+
+type SyncSummary = {
+  downloaded: number;
+  deleted: number;
+  cancelled: boolean;
+  skippedRemoved: number;
+};
+
+// Karşılaştırma/eşitlemenin hangi manifest ile yapıldığını hatırlar
+type ManifestSource = { kind: "file"; path: string } | { kind: "sample" };
+
 // Tarayıcıda (npm run dev) Tauri API'si yoktur; bu durumda arayüz bilgi mesajı gösterir.
 const isTauri = "__TAURI_INTERNALS__" in window;
 
@@ -38,6 +61,23 @@ export default function App() {
   const [compareResult, setCompareResult] = useState<CompareResult | null>(null);
   const [comparing, setComparing] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
+  const [manifestSource, setManifestSource] = useState<ManifestSource | null>(null);
+  const [deleteRemoved, setDeleteRemoved] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [progress, setProgress] = useState<SyncProgress | null>(null);
+  const [syncSummary, setSyncSummary] = useState<SyncSummary | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  // Rust tarafından yayınlanan ilerleme event'lerini dinle
+  useEffect(() => {
+    if (!isTauri) return;
+    const unlisten = listen<SyncProgress>("sync-progress", (event) => {
+      setProgress(event.payload);
+    });
+    return () => {
+      unlisten.then((off) => off());
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTauri) {
@@ -82,18 +122,33 @@ export default function App() {
       if (typeof selected !== "string") return; // kullanıcı iptal etti
       setModsPath(selected);
       setAutoDetected(false);
-      // Klasör değişince eski karşılaştırma sonucu geçersiz olur
-      setCompareResult(null);
-      setCompareError(null);
+      // Klasör değişince eski karşılaştırma/eşitleme sonuçları geçersiz olur
+      resetCompare();
       await invoke("save_settings", { settings: { modsPath: selected } });
     } catch (error) {
       setMessage(`Klasör seçilemedi: ${error}`);
     }
   }
 
+  function resetCompare() {
+    setCompareResult(null);
+    setCompareError(null);
+    setSyncSummary(null);
+    setSyncError(null);
+    setProgress(null);
+  }
+
+  async function runCompare(source: ManifestSource, dir: string) {
+    return source.kind === "file"
+      ? invoke<CompareResult>("compare_mods", { modsDir: dir, manifestPath: source.path })
+      : invoke<CompareResult>("compare_sample", { modsDir: dir });
+  }
+
   async function compareWithManifest() {
     if (!modsPath) return;
     setCompareError(null);
+    setSyncSummary(null);
+    setSyncError(null);
     setComparing(true);
     try {
       const selected = await open({
@@ -103,10 +158,9 @@ export default function App() {
         defaultPath: modsPath,
       });
       if (typeof selected !== "string") return; // kullanıcı iptal etti
-      const result = await invoke<CompareResult>("compare_mods", {
-        modsDir: modsPath,
-        manifestPath: selected,
-      });
+      const source: ManifestSource = { kind: "file", path: selected };
+      const result = await runCompare(source, modsPath);
+      setManifestSource(source);
       setCompareResult(result);
     } catch (error) {
       setCompareResult(null);
@@ -119,15 +173,60 @@ export default function App() {
   async function compareWithSample() {
     if (!modsPath) return;
     setCompareError(null);
+    setSyncSummary(null);
+    setSyncError(null);
     setComparing(true);
     try {
-      const result = await invoke<CompareResult>("compare_sample", { modsDir: modsPath });
+      const source: ManifestSource = { kind: "sample" };
+      const result = await runCompare(source, modsPath);
+      setManifestSource(source);
       setCompareResult(result);
     } catch (error) {
       setCompareResult(null);
       setCompareError(`Karşılaştırma yapılamadı: ${error}`);
     } finally {
       setComparing(false);
+    }
+  }
+
+  async function startSync() {
+    if (!modsPath || !manifestSource) return;
+    const dir = modsPath;
+    const source = manifestSource;
+
+    setSyncing(true);
+    setSyncError(null);
+    setSyncSummary(null);
+    setProgress(null);
+
+    try {
+      const summary = await invoke<SyncSummary>("sync_mods", {
+        modsDir: dir,
+        manifestPath: source.kind === "file" ? source.path : null,
+        deleteRemoved,
+      });
+      setSyncSummary(summary);
+    } catch (error) {
+      setSyncError(`Eşitleme başarısız: ${error}`);
+    } finally {
+      setSyncing(false);
+      setProgress(null);
+    }
+
+    // İşlem bitince diff'i otomatik yenile
+    try {
+      const result = await runCompare(source, dir);
+      setCompareResult(result);
+    } catch (error) {
+      setCompareError(`Karşılaştırma yapılamadı: ${error}`);
+    }
+  }
+
+  async function cancelSync() {
+    try {
+      await invoke("cancel_sync");
+    } catch (error) {
+      setSyncError(`İptal edilemedi: ${error}`);
     }
   }
 
@@ -205,14 +304,14 @@ export default function App() {
               </h2>
               <p className="mt-1 text-sm text-slate-400">
                 manifest.json ile mods klasörünü SHA-256 üzerinden karşılaştırır.
-                Bu adımda hiçbir dosya indirilmez veya silinmez.
+                Eşitle ile eksik/güncellenecek modlar indirilir.
               </p>
             </div>
             <div className="flex shrink-0 flex-col gap-2">
               <button
                 type="button"
                 onClick={compareWithManifest}
-                disabled={!isTauri || !modsPath || comparing}
+                disabled={!isTauri || !modsPath || comparing || syncing}
                 className="rounded-lg border border-line bg-base px-4 py-2 text-sm font-medium text-slate-100 transition-colors hover:border-sky-500/60 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 Manifest Seç & Kontrol Et
@@ -220,7 +319,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={compareWithSample}
-                disabled={!isTauri || !modsPath || comparing}
+                disabled={!isTauri || !modsPath || comparing || syncing}
                 className="rounded-lg border border-line px-4 py-1.5 text-xs text-slate-300 transition-colors hover:border-sky-500/60 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 Örnek manifest ile dene
@@ -247,6 +346,21 @@ export default function App() {
               </div>
             )}
           </div>
+
+          {compareResult && !comparing && (
+            <SyncPanel
+              result={compareResult}
+              syncing={syncing}
+              progress={progress}
+              summary={syncSummary}
+              error={syncError}
+              deleteRemoved={deleteRemoved}
+              onToggleDelete={setDeleteRemoved}
+              onSync={startSync}
+              onCancel={cancelSync}
+              disabled={!isTauri}
+            />
+          )}
         </section>
         </div>
       </main>
@@ -355,5 +469,145 @@ function formatSize(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function progressLabel(p: SyncProgress) {
+  switch (p.stage) {
+    case "done":
+      return "Tamamlandı";
+    case "verify":
+      return `Doğrulanıyor: ${p.fileName}`;
+    case "delete":
+      return `Siliniyor: ${p.fileName} (${p.index}/${p.totalFiles})`;
+    default:
+      return `İndiriliyor: ${p.fileName} (${p.index}/${p.totalFiles})`;
+  }
+}
+
+function SyncPanel({
+  result,
+  syncing,
+  progress,
+  summary,
+  error,
+  deleteRemoved,
+  onToggleDelete,
+  onSync,
+  onCancel,
+  disabled,
+}: {
+  result: CompareResult;
+  syncing: boolean;
+  progress: SyncProgress | null;
+  summary: SyncSummary | null;
+  error: string | null;
+  deleteRemoved: boolean;
+  onToggleDelete: (value: boolean) => void;
+  onSync: () => void;
+  onCancel: () => void;
+  disabled: boolean;
+}) {
+  const { diff } = result;
+  const downloadCount = diff.added.length + diff.updated.length;
+  const hasRemoved = diff.removed.length > 0;
+  const hasWork = downloadCount + diff.removed.length > 0;
+
+  // Yapılacak iş yoksa, özet/hata da yoksa paneli gösterme
+  if (!hasWork && !summary && !error) return null;
+
+  return (
+    <div className="mt-5 border-t border-line pt-5">
+      {!syncing && hasWork && (
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            {hasRemoved ? (
+              <label className="flex items-start gap-2 text-sm text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={deleteRemoved}
+                  onChange={(event) => onToggleDelete(event.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-red-500"
+                />
+                <span>
+                  Kaldırılacak modları da sil ({diff.removed.length})
+                  <span className="mt-0.5 block text-xs text-slate-400">
+                    İşaretlemezseniz bu dosyalara dokunulmaz.
+                  </span>
+                </span>
+              </label>
+            ) : (
+              <p className="text-sm text-slate-300">{downloadCount} mod indirilecek.</p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onSync}
+            disabled={disabled}
+            className="shrink-0 rounded-lg bg-sky-500 px-5 py-2 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Eşitle
+          </button>
+        </div>
+      )}
+
+      {syncing && (
+        <div>
+          <div className="flex items-center justify-between gap-4">
+            <p className="min-w-0 break-all text-sm text-slate-200">
+              {progress ? progressLabel(progress) : "Hazırlanıyor..."}
+            </p>
+            <button
+              type="button"
+              onClick={onCancel}
+              className="shrink-0 rounded-lg border border-red-500/50 px-4 py-1.5 text-sm text-red-300 transition-colors hover:border-red-400 hover:text-red-200"
+            >
+              İptal
+            </button>
+          </div>
+
+          <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-line">
+            <div
+              className="h-full rounded-full bg-sky-500 transition-[width] duration-150"
+              style={{ width: `${Math.min(100, Math.max(0, progress?.percent ?? 0))}%` }}
+            />
+          </div>
+
+          {progress && (
+            <p className="mt-2 text-xs text-slate-400">
+              {formatSize(progress.downloadedBytes)} / {formatSize(progress.totalBytes)} · %
+              {progress.percent}
+              {progress.totalFiles > 0 && progress.stage !== "done"
+                ? ` · ${progress.index}/${progress.totalFiles} dosya`
+                : ""}
+            </p>
+          )}
+        </div>
+      )}
+
+      {!syncing && error && (
+        <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-300">
+          {error}
+        </div>
+      )}
+
+      {!syncing && !error && summary && (
+        <div
+          className={
+            summary.cancelled
+              ? "rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+              : "rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-300"
+          }
+        >
+          {summary.cancelled ? "İptal edildi. " : "Eşitleme tamamlandı. "}
+          {summary.downloaded} mod indirildi, {summary.deleted} mod silindi.
+          {summary.skippedRemoved > 0 && (
+            <span className="mt-1 block text-xs text-slate-300">
+              {summary.skippedRemoved} kaldırılacak mod silinmedi (onay verilmedi).
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 

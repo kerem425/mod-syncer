@@ -81,9 +81,37 @@ indirilmez veya silinmez; sadece rapor üretilir.
 
 Birim testleri: `cd src-tauri; cargo test`
 
+## Eşitleme
+
+`src-tauri/src/sync.rs` içindeki `sync_mods` akışı:
+
+1. Klasörde kalmış eski `.part` dosyaları temizlenir.
+2. `added` + `updated` modlar URL'lerinden `.part` uzantısıyla indirilir (streaming).
+3. İndirme bitince SHA-256 hesaplanır; manifest ile uyuşmazsa `.part` silinir ve hata döner.
+4. Doğrulanan dosya asıl `.jar` adına atomik olarak taşınır (`rename`).
+5. **Tüm indirmeler başarılı olduktan sonra** ve kullanıcı onayladıysa (`deleteRemoved`) `removed` modlar silinir.
+   Onay verilmezse bu dosyalara dokunulmaz.
+6. İptal (`cancel_sync`) indirme döngüsünü durdurur; yarım kalan `.part` silinir.
+
+İlerleme `sync-progress` event'i ile yayınlanır:
+
+```json
+{
+  "stage": "download | verify | delete | done",
+  "fileName": "ornek-mod.jar",
+  "index": 1,
+  "totalFiles": 3,
+  "downloadedBytes": 524288,
+  "totalBytes": 2097152,
+  "percent": 25
+}
+```
+
+Dosya adları yalnızca `.jar` uzantılı tek dosya adı olabilir (path traversal engeli).
+
 ## Durum
 
 - [x] Adım 1: Temel iskelet + koyu tema
 - [x] Adım 2: `mods/` klasörü seçimi + kalıcı kayıt
 - [x] Adım 3: `manifest.json` şeması + SHA-256 diff motoru
-- [ ] Adım 4: İndirme / silme (eşitleme)
+- [x] Adım 4: Güvenli indirme/silme, ilerleme ve iptal
