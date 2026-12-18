@@ -41,8 +41,49 @@ Seçilen `mods/` yolu `%APPDATA%\com.modsyncer.app\settings.json` dosyasında sa
 2. `%APPDATA%\.minecraft`
 3. `%USERPROFILE%\.minecraft\mods`
 
+## Manifest şeması
+
+```json
+{
+  "name": "Örnek Mod Paketi",
+  "version": "1.0.0",
+  "minecraftVersion": "1.21.1",
+  "loader": "neoforge",
+  "mods": [
+    {
+      "fileName": "ornek-mod-1.0.0.jar",
+      "sha256": "64 haneli küçük harf hex",
+      "size": 123456,
+      "url": "https://example.com/mods/ornek-mod-1.0.0.jar",
+      "side": "client"
+    }
+  ]
+}
+```
+
+- `side` opsiyoneldir (`client`, `server`, `both`).
+- Proje kökündeki `manifest.sample.json` deneme amaçlı örnek manifesttir; uygulamaya gömülür
+  ve arayüzdeki **Örnek manifest ile dene** butonu onu kullanır.
+
+## Karşılaştırma (diff)
+
+`src-tauri/src/manifest.rs` içindeki `compare_mods(mods_dir, manifest)` fonksiyonu:
+
+1. `mods/` klasöründeki sadece `.jar` dosyalarının SHA-256 değerini hesaplar.
+2. Sonucu dört listeye ayırır:
+   - `added`: manifest'te var, yerelde yok
+   - `updated`: dosya adı aynı, SHA-256 farklı
+   - `removed`: yerelde var, manifest'te yok
+   - `unchanged`: SHA-256 birebir eşit
+
+Dosya adı karşılaştırması büyük/küçük harf duyarsızdır (Windows). Bu adımda hiçbir dosya
+indirilmez veya silinmez; sadece rapor üretilir.
+
+Birim testleri: `cd src-tauri; cargo test`
+
 ## Durum
 
 - [x] Adım 1: Temel iskelet + koyu tema
 - [x] Adım 2: `mods/` klasörü seçimi + kalıcı kayıt
-- [ ] Adım 3: `manifest.json` karşılaştırma ve eşitleme
+- [x] Adım 3: `manifest.json` şeması + SHA-256 diff motoru
+- [ ] Adım 4: İndirme / silme (eşitleme)

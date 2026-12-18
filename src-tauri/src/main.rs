@@ -1,11 +1,15 @@
 // Sürüm derlemelerinde konsol penceresini gizle
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod manifest;
+
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
+
+use manifest::CompareResult;
 
 /// Uygulama ayarları: config klasöründeki settings.json içinde tutulur.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -57,13 +61,40 @@ fn detect_mods_dir(app: AppHandle) -> Option<String> {
         .map(|path| path.to_string_lossy().to_string())
 }
 
+/// Seçilen manifest.json ile mods klasörünü karşılaştırır (hiçbir dosya değiştirilmez).
+/// Hash hesaplama ağır bir iş olduğu için ayrı bir thread'de çalışır, arayüz donmaz.
+#[tauri::command]
+async fn compare_mods(mods_dir: String, manifest_path: String) -> Result<CompareResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let manifest = manifest::read_manifest(Path::new(&manifest_path))?;
+        let diff = manifest::compare_mods(Path::new(&mods_dir), &manifest)?;
+        Ok(CompareResult::new(manifest, diff))
+    })
+    .await
+    .map_err(|e| format!("karşılaştırma iptal edildi: {e}"))?
+}
+
+/// Projeye gömülü örnek manifest ile karşılaştırır (deneme amaçlı).
+#[tauri::command]
+async fn compare_sample(mods_dir: String) -> Result<CompareResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let manifest = manifest::parse_manifest(manifest::SAMPLE_MANIFEST)?;
+        let diff = manifest::compare_mods(Path::new(&mods_dir), &manifest)?;
+        Ok(CompareResult::new(manifest, diff))
+    })
+    .await
+    .map_err(|e| format!("karşılaştırma iptal edildi: {e}"))?
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             load_settings,
             save_settings,
-            detect_mods_dir
+            detect_mods_dir,
+            compare_mods,
+            compare_sample
         ])
         .run(tauri::generate_context!())
         .expect("Mod Syncer başlatılırken hata oluştu");

@@ -1,0 +1,41 @@
+{
+  "name": "Örnek Mod Paketi",
+  "version": "1.0.0",
+  "minecraftVersion": "1.21.1",
+  "loader": "neoforge",
+  "mods": [
+    {
+      "fileName": "appleskin-neoforge-mc1.21-3.0.9.jar",
+      "sha256": "38b48dd6231341c9f964ce6e42c57ec866c6cc8f72bec938390a59bafb3922df",
+      "size": 75804,
+      "url": "https://example.com/mods/appleskin-neoforge-mc1.21-3.0.9.jar",
+      "side": "client"
+    },
+    {
+      "fileName": "MouseTweaks-neoforge-mc1.21-2.26.1.jar",
+      "sha256": "68e6f4201c5de97b77929a7215c9552495696ca6a3bf3ae4eacc34e135f6cc8b",
+      "size": 73938,
+      "url": "https://example.com/mods/MouseTweaks-neoforge-mc1.21-2.26.1.jar"
+    },
+    {
+      "fileName": "Clumps-neoforge-1.21.1-19.0.0.1.jar",
+      "sha256": "b524ccdace2ef8fd19f5b2074f7de1103ac5065c52553f064c00e098346c293e",
+      "size": 18382,
+      "url": "https://example.com/mods/Clumps-neoforge-1.21.1-19.0.0.1.jar",
+      "side": "both"
+    },
+    {
+      "fileName": "sodium-neoforge-0.8.12+mc1.21.1.jar",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1291418,
+      "url": "https://example.com/mods/sodium-neoforge-0.8.12+mc1.21.1.jar",
+      "side": "client"
+    },
+    {
+      "fileName": "ornek-yeni-mod-1.2.3.jar",
+      "sha256": "a3f5c1e08b7d4926e1c3b0a58f6d2e4c9b8a7f6e5d4c3b2a1908f7e6d5c4b3a2",
+      "size": 1234567,
+      "url": "https://example.com/mods/ornek-yeni-mod-1.2.3.jar"
+    }
+  ]
+}
