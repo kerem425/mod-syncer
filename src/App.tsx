@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 
 type Settings = {
   modsPath: string | null;
+  manifestUrl: string | null;
 };
 
 type DiffEntry = {
@@ -40,15 +41,35 @@ type SyncProgress = {
   percent: number;
 };
 
+type SyncFailure = {
+  fileName: string;
+  error: string;
+};
+
 type SyncSummary = {
   downloaded: number;
   deleted: number;
   cancelled: boolean;
   skippedRemoved: number;
+  completed: string[];
+  failed: SyncFailure[];
+  remaining: string[];
+};
+
+type FetchedManifest = {
+  name: string;
+  version: string;
+  minecraftVersion: string;
+  loader: string;
+  modCount: number;
+  cachedPath: string;
 };
 
 // Karşılaştırma/eşitlemenin hangi manifest ile yapıldığını hatırlar
-type ManifestSource = { kind: "file"; path: string } | { kind: "sample" };
+type ManifestSource =
+  | { kind: "file"; path: string }
+  | { kind: "sample" }
+  | { kind: "url"; url: string; cachedPath: string };
 
 // Tarayıcıda (npm run dev) Tauri API'si yoktur; bu durumda arayüz bilgi mesajı gösterir.
 const isTauri = "__TAURI_INTERNALS__" in window;
@@ -58,6 +79,7 @@ export default function App() {
   const [autoDetected, setAutoDetected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
+  const [manifestUrlInput, setManifestUrlInput] = useState("");
   const [compareResult, setCompareResult] = useState<CompareResult | null>(null);
   const [comparing, setComparing] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
@@ -88,6 +110,7 @@ export default function App() {
     async function init() {
       try {
         const settings = await invoke<Settings>("load_settings");
+        setManifestUrlInput(settings.manifestUrl ?? "");
         if (settings.modsPath) {
           setModsPath(settings.modsPath);
           return;
@@ -98,7 +121,9 @@ export default function App() {
         if (detected) {
           setModsPath(detected);
           setAutoDetected(true);
-          await invoke("save_settings", { settings: { modsPath: detected } });
+          await invoke("save_settings", {
+            settings: { modsPath: detected, manifestUrl: settings.manifestUrl ?? null },
+          });
         }
       } catch (error) {
         setMessage(`Ayarlar yüklenemedi: ${error}`);
@@ -109,6 +134,14 @@ export default function App() {
 
     init();
   }, []);
+
+  // Ayarları (modsPath + manifestUrl birlikte) kalıcı olarak kaydeder.
+  async function persistSettings(next: { modsPath?: string | null; manifestUrl?: string | null }) {
+    const path = next.modsPath !== undefined ? next.modsPath : modsPath;
+    const url =
+      next.manifestUrl !== undefined ? next.manifestUrl : manifestUrlInput.trim() || null;
+    await invoke("save_settings", { settings: { modsPath: path, manifestUrl: url } });
+  }
 
   async function chooseFolder() {
     setMessage(null);
@@ -124,7 +157,7 @@ export default function App() {
       setAutoDetected(false);
       // Klasör değişince eski karşılaştırma/eşitleme sonuçları geçersiz olur
       resetCompare();
-      await invoke("save_settings", { settings: { modsPath: selected } });
+      await persistSettings({ modsPath: selected });
     } catch (error) {
       setMessage(`Klasör seçilemedi: ${error}`);
     }
@@ -138,10 +171,26 @@ export default function App() {
     setProgress(null);
   }
 
+  // URL kaynaklı manifesti tazeler: indirir, doğrular, önbellek yolunu günceller.
+  async function resolveSource(source: ManifestSource): Promise<ManifestSource> {
+    if (source.kind !== "url") return source;
+    const fetched = await invoke<FetchedManifest>("fetch_manifest_from_url", {
+      url: source.url,
+    });
+    return { kind: "url", url: source.url, cachedPath: fetched.cachedPath };
+  }
+
   async function runCompare(source: ManifestSource, dir: string) {
-    return source.kind === "file"
-      ? invoke<CompareResult>("compare_mods", { modsDir: dir, manifestPath: source.path })
-      : invoke<CompareResult>("compare_sample", { modsDir: dir });
+    if (source.kind === "file") {
+      return invoke<CompareResult>("compare_mods", { modsDir: dir, manifestPath: source.path });
+    }
+    if (source.kind === "url") {
+      return invoke<CompareResult>("compare_mods", {
+        modsDir: dir,
+        manifestPath: source.cachedPath,
+      });
+    }
+    return invoke<CompareResult>("compare_sample", { modsDir: dir });
   }
 
   async function compareWithManifest() {
@@ -165,6 +214,28 @@ export default function App() {
     } catch (error) {
       setCompareResult(null);
       setCompareError(`Karşılaştırma yapılamadı: ${error}`);
+    } finally {
+      setComparing(false);
+    }
+  }
+
+  async function compareWithUrl() {
+    const url = manifestUrlInput.trim();
+    if (!modsPath || !url) return;
+    setCompareError(null);
+    setSyncSummary(null);
+    setSyncError(null);
+    setComparing(true);
+    try {
+      const source = await resolveSource({ kind: "url", url, cachedPath: "" });
+      const result = await runCompare(source, modsPath);
+      setManifestSource(source);
+      setCompareResult(result);
+      // Başarılıysa URL'yi ayarlara kaydet
+      await persistSettings({ manifestUrl: url });
+    } catch (error) {
+      setCompareResult(null);
+      setCompareError(`URL'den kontrol edilemedi: ${error}`);
     } finally {
       setComparing(false);
     }
@@ -202,7 +273,8 @@ export default function App() {
     try {
       const summary = await invoke<SyncSummary>("sync_mods", {
         modsDir: dir,
-        manifestPath: source.kind === "file" ? source.path : null,
+        manifestPath:
+          source.kind === "sample" ? null : source.kind === "file" ? source.path : source.cachedPath,
         deleteRemoved,
       });
       setSyncSummary(summary);
@@ -213,9 +285,11 @@ export default function App() {
       setProgress(null);
     }
 
-    // İşlem bitince diff'i otomatik yenile
+    // İşlem bitince diff'i otomatik yenile (URL kaynaklıysa manifest tazelenir)
     try {
-      const result = await runCompare(source, dir);
+      const freshSource = await resolveSource(source);
+      if (freshSource !== source) setManifestSource(freshSource);
+      const result = await runCompare(freshSource, dir);
       setCompareResult(result);
     } catch (error) {
       setCompareError(`Karşılaştırma yapılamadı: ${error}`);
@@ -325,6 +399,25 @@ export default function App() {
                 Örnek manifest ile dene
               </button>
             </div>
+          </div>
+
+          <div className="mt-4 flex gap-2">
+            <input
+              type="url"
+              value={manifestUrlInput}
+              onChange={(event) => setManifestUrlInput(event.target.value)}
+              placeholder="https://ornek.com/manifest.json"
+              disabled={!isTauri || comparing || syncing}
+              className="min-w-0 flex-1 rounded-lg border border-line bg-base px-3 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
+            />
+            <button
+              type="button"
+              onClick={compareWithUrl}
+              disabled={!isTauri || !modsPath || comparing || syncing || !manifestUrlInput.trim()}
+              className="shrink-0 rounded-lg border border-line bg-base px-4 py-2 text-sm font-medium text-slate-100 transition-colors hover:border-sky-500/60 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              URL'den Kontrol Et
+            </button>
           </div>
 
           <div className="mt-5">
@@ -511,13 +604,16 @@ function SyncPanel({
   const downloadCount = diff.added.length + diff.updated.length;
   const hasRemoved = diff.removed.length > 0;
   const hasWork = downloadCount + diff.removed.length > 0;
+  // Başarısız veya denenmeyen dosya varsa "Kalanları Tekrar Dene" gösterilir
+  const hasRemainder =
+    (summary?.failed.length ?? 0) + (summary?.remaining.length ?? 0) > 0;
 
   // Yapılacak iş yoksa, özet/hata da yoksa paneli gösterme
   if (!hasWork && !summary && !error) return null;
 
   return (
     <div className="mt-5 border-t border-line pt-5">
-      {!syncing && hasWork && (
+      {!syncing && hasWork && !hasRemainder && (
         <div className="flex items-center justify-between gap-4">
           <div>
             {hasRemoved ? (
@@ -591,22 +687,109 @@ function SyncPanel({
       )}
 
       {!syncing && !error && summary && (
-        <div
-          className={
-            summary.cancelled
-              ? "rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
-              : "rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-300"
-          }
-        >
-          {summary.cancelled ? "İptal edildi. " : "Eşitleme tamamlandı. "}
-          {summary.downloaded} mod indirildi, {summary.deleted} mod silindi.
-          {summary.skippedRemoved > 0 && (
-            <span className="mt-1 block text-xs text-slate-300">
-              {summary.skippedRemoved} kaldırılacak mod silinmedi (onay verilmedi).
-            </span>
+        <div className="space-y-3">
+          <div
+            className={
+              summary.cancelled || summary.failed.length > 0
+                ? "rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+                : "rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-300"
+            }
+          >
+            {summary.cancelled
+              ? "İptal edildi. "
+              : summary.failed.length > 0
+                ? "Eşitleme tamamlandı ancak bazı dosyalar indirilemedi. "
+                : "Eşitleme tamamlandı. "}
+            {summary.downloaded} mod indirildi, {summary.deleted} mod silindi.
+            {summary.skippedRemoved > 0 && (
+              <span className="mt-1 block text-xs text-slate-300">
+                {summary.skippedRemoved} kaldırılacak mod silinmedi (onay verilmedi).
+              </span>
+            )}
+            {summary.failed.length > 0 && deleteRemoved && diff.removed.length > 0 && (
+              <span className="mt-1 block text-xs text-slate-300">
+                Hatalar nedeniyle kaldırılacak modlara dokunulmadı.
+              </span>
+            )}
+          </div>
+
+          {summary.completed.length > 0 && (
+            <SummaryFileList
+              title="Bu çalıştırmada tamamlananlar"
+              symbol="✓"
+              symbolClass="text-emerald-400"
+              items={summary.completed.map((name) => ({ fileName: name }))}
+            />
+          )}
+
+          {summary.failed.length > 0 && (
+            <SummaryFileList
+              title="İndirilemeyenler"
+              symbol="✗"
+              symbolClass="text-red-400"
+              items={summary.failed}
+            />
+          )}
+
+          {summary.remaining.length > 0 && (
+            <SummaryFileList
+              title="Denenmeyenler (iptal)"
+              symbol="…"
+              symbolClass="text-amber-400"
+              items={summary.remaining.map((name) => ({ fileName: name }))}
+            />
+          )}
+
+          {hasRemainder && (
+            <div className="flex items-center justify-between gap-4">
+              <p className="text-xs text-slate-400">
+                Kalan dosyalar tekrar denenir; tamamlananlar atlanır.
+              </p>
+              <button
+                type="button"
+                onClick={onSync}
+                disabled={disabled}
+                className="shrink-0 rounded-lg bg-sky-500 px-5 py-2 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Kalanları Tekrar Dene
+              </button>
+            </div>
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function SummaryFileList({
+  title,
+  symbol,
+  symbolClass,
+  items,
+}: {
+  title: string;
+  symbol: string;
+  symbolClass: string;
+  items: { fileName: string; error?: string }[];
+}) {
+  return (
+    <div>
+      <h3 className="text-sm font-medium text-slate-300">
+        {title} <span className="text-slate-500">({items.length})</span>
+      </h3>
+      <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto rounded-lg border border-line bg-base px-4 py-3">
+        {items.map((item) => (
+          <li key={item.fileName} className="text-sm">
+            <div className="flex items-baseline gap-2">
+              <span className={`w-3 shrink-0 font-mono ${symbolClass}`}>{symbol}</span>
+              <span className="font-mono break-all text-slate-200">{item.fileName}</span>
+            </div>
+            {item.error && (
+              <p className="mt-0.5 pl-5 text-xs break-all text-red-300">{item.error}</p>
+            )}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

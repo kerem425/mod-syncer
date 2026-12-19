@@ -19,12 +19,21 @@ use manifest::CompareResult;
 struct Settings {
     #[serde(default)]
     mods_path: Option<String>,
+    #[serde(default)]
+    manifest_url: Option<String>,
 }
 
 fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join("settings.json"))
+}
+
+/// URL'den çekilen manifestin önbellek dosyası (karşılaştırma ve eşitleme bunu okur).
+fn manifest_cache_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("manifest-cache.json"))
 }
 
 #[tauri::command]
@@ -127,6 +136,38 @@ fn cancel_sync() {
     sync::CANCEL.store(true, Ordering::SeqCst);
 }
 
+/// URL'den çekilen manifest bilgisi.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchedManifest {
+    name: String,
+    version: String,
+    minecraft_version: String,
+    loader: String,
+    mod_count: usize,
+    /// Çekilen ham JSON'un kaydedildiği dosya (compare_mods / sync_mods bunu kullanır).
+    cached_path: String,
+}
+
+/// Manifest'i uzak URL'den indirir: zaman aşımı, HTTP durum kontrolü, boyut sınırı ve
+/// BOM toleranslı JSON parse. Başarılıysa ham içerik önbelleğe yazılır.
+#[tauri::command]
+async fn fetch_manifest_from_url(app: AppHandle, url: String) -> Result<FetchedManifest, String> {
+    let (manifest, raw) = manifest::fetch_manifest_from_url(&url).await?;
+
+    let cache_file = manifest_cache_file(&app)?;
+    fs::write(&cache_file, raw).map_err(|e| format!("manifest önbelleğe yazılamadı: {e}"))?;
+
+    Ok(FetchedManifest {
+        name: manifest.name,
+        version: manifest.version,
+        minecraft_version: manifest.minecraft_version,
+        loader: manifest.loader,
+        mod_count: manifest.mods.len(),
+        cached_path: cache_file.to_string_lossy().to_string(),
+    })
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -137,7 +178,8 @@ fn main() {
             compare_mods,
             compare_sample,
             sync_mods,
-            cancel_sync
+            cancel_sync,
+            fetch_manifest_from_url
         ])
         .run(tauri::generate_context!())
         .expect("Mod Syncer başlatılırken hata oluştu");

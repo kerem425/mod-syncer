@@ -18,8 +18,13 @@ npm install
 npm run tauri dev     # masaüstü uygulamasını başlatır
 npm run dev           # sadece arayüz (http://localhost:1420)
 npm run build         # arayüzü dist/ klasörüne derler
-npm run tauri build   # kurulum paketi üretir
+npm run tauri build   # NSIS (.exe) + MSI kurulum paketi üretir
 ```
+
+Paketler `src-tauri/target/release/bundle/` altında oluşur:
+
+- `nsis/Mod Syncer_0.1.0_x64-setup.exe` (kullanıcı bazlı kurulum, Türkçe/İngilizce)
+- `msi/Mod Syncer_0.1.0_x64_en-US.msi`
 
 ## Tema
 
@@ -33,7 +38,18 @@ Renkler `src/index.css` içindeki `@theme` bloğunda `--color-base`, `--color-ca
 
 ## Ayarlar
 
-Seçilen `mods/` yolu `%APPDATA%\com.modsyncer.app\settings.json` dosyasında saklanır.
+`%APPDATA%\com.modsyncer.app\settings.json` dosyasında saklanır:
+
+```json
+{
+  "modsPath": "C:\\Users\\...\\AppData\\Roaming\\.minecraft\\mods",
+  "manifestUrl": "https://ornek.com/manifest.json"
+}
+```
+
+- `manifestUrl`: arayüzdeki URL girişinden **URL'den Kontrol Et** başarılı olunca kaydedilir.
+- URL'den çekilen ham manifest `manifest-cache.json` dosyasına yazılır; karşılaştırma ve
+  eşitleme bu önbelleği kullanır, her eşitleme sonunda URL tazelenir.
 
 İlk açılışta şu konumlar sırayla kontrol edilir ve bulunan ilk klasör önerilir:
 
@@ -109,9 +125,32 @@ Birim testleri: `cd src-tauri; cargo test`
 
 Dosya adları yalnızca `.jar` uzantılı tek dosya adı olabilir (path traversal engeli).
 
+## Uzak manifest
+
+`fetch_manifest_from_url(url)` komutu:
+
+- URL yalnızca `http://` veya `https://` olabilir.
+- 10 sn bağlanma + 30 sn toplam zaman aşımı.
+- HTTP 2xx dışı durumlarda hata döner.
+- 2 MB üstü yanıtlar reddedilir.
+- JSON UTF-8 olarak çözülür, baştaki BOM atılır.
+
+## Hata / iptal sonrası
+
+Eşitleme tek dosya hatasında durmaz; diğer dosyalara devam eder. Özet dört listeyi içerir:
+
+- `completed`: bu çalıştırmada indirilen dosyalar
+- `failed`: indirilemeyenler ve hata mesajları
+- `remaining`: iptal nedeniyle denenmeyenler
+- Kaldırılacak modlar yalnızca **hiç hata yoksa ve iptal olmadıysa** silinir.
+
+`failed` veya `remaining` boş değilse arayüz **Kalanları Tekrar Dene** butonu gösterir; bu buton
+aynı eşitlemeyi yeniden çalıştırır (hash'i tutan dosyalar `unchanged` olduğu için tekrar inmez).
+
 ## Durum
 
 - [x] Adım 1: Temel iskelet + koyu tema
 - [x] Adım 2: `mods/` klasörü seçimi + kalıcı kayıt
 - [x] Adım 3: `manifest.json` şeması + SHA-256 diff motoru
 - [x] Adım 4: Güvenli indirme/silme, ilerleme ve iptal
+- [x] Adım 5: URL'den manifest, tekrar deneme akışı, release paketleme

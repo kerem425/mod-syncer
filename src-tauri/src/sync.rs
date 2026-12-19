@@ -55,6 +55,14 @@ pub struct SyncProgress {
     pub percent: u8,
 }
 
+/// Tek dosya hatası (tekrar denenebilir).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncFailure {
+    pub file_name: String,
+    pub error: String,
+}
+
 /// Eşitleme sonucu özeti.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +73,12 @@ pub struct SyncSummary {
     pub cancelled: bool,
     /// Onay verilmediği için silinmeyen `removed` dosya sayısı.
     pub skipped_removed: usize,
+    /// Bu çalıştırmada başarıyla indirilen dosyalar.
+    pub completed: Vec<String>,
+    /// Hata alan dosyalar ve hata mesajları.
+    pub failed: Vec<SyncFailure>,
+    /// İptal nedeniyle denenmeyen dosyalar.
+    pub remaining: Vec<String>,
 }
 
 /// Dosya adı güvenli mi: tek normal bileşen ve .jar uzantılı olmalı (path traversal engeli).
@@ -277,15 +291,16 @@ where
         .map_err(|e| format!("HTTP istemcisi oluşturulamadı: {e}"))?;
 
     let mut downloaded_bytes: u64 = 0;
-    let mut downloaded_count: usize = 0;
+    let mut completed: Vec<String> = Vec::new();
+    let mut failed: Vec<SyncFailure> = Vec::new();
+    let mut remaining: Vec<String> = Vec::new();
+    let mut cancelled = false;
 
     for (i, item) in tasks.iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
-            return Ok(SyncSummary {
-                downloaded: downloaded_count,
-                cancelled: true,
-                ..Default::default()
-            });
+            cancelled = true;
+            remaining.extend(tasks[i..].iter().map(|t| t.file_name.clone()));
+            break;
         }
 
         let job = JobBase {
@@ -294,36 +309,41 @@ where
             bytes_before: downloaded_bytes,
             total_bytes,
         };
-        let (outcome, received) =
-            download_mod_file(&client, item, mods_dir, cancel, job, progress).await?;
 
-        if outcome == FileOutcome::Cancelled {
-            return Ok(SyncSummary {
-                downloaded: downloaded_count,
-                cancelled: true,
-                ..Default::default()
-            });
+        // Tek dosya hatası tüm işlemi durdurmaz; diğer dosyalar denenmeye devam eder
+        match download_mod_file(&client, item, mods_dir, cancel, job, progress).await {
+            Ok((FileOutcome::Done, received)) => {
+                downloaded_bytes += received;
+                completed.push(item.file_name.clone());
+            }
+            Ok((FileOutcome::Cancelled, _)) => {
+                cancelled = true;
+                remaining.extend(tasks[i..].iter().map(|t| t.file_name.clone()));
+                break;
+            }
+            Err(error) => {
+                failed.push(SyncFailure {
+                    file_name: item.file_name.clone(),
+                    error,
+                });
+            }
         }
-
-        downloaded_bytes += received;
-        downloaded_count += 1;
     }
 
-    // Silme aşaması: yalnızca kullanıcı onayladıysa
+    let downloaded_count = completed.len();
+
+    // Silme aşaması: yalnızca kullanıcı onayladıysa ve hiçbir indirme başarısız/iptal olmadıysa
     let mut deleted = 0usize;
     let mut skipped_removed = 0usize;
+    let deletions_allowed = failed.is_empty() && !cancelled;
 
     if !diff.removed.is_empty() {
-        if delete_removed {
+        if delete_removed && deletions_allowed {
             let total = diff.removed.len();
             for (i, entry) in diff.removed.iter().enumerate() {
                 if cancel.load(Ordering::SeqCst) {
-                    return Ok(SyncSummary {
-                        downloaded: downloaded_count,
-                        deleted,
-                        cancelled: true,
-                        skipped_removed: 0,
-                    });
+                    cancelled = true;
+                    break;
                 }
                 if !is_safe_file_name(&entry.file_name) {
                     return Err(format!("Geçersiz dosya adı: {}", entry.file_name));
@@ -344,26 +364,31 @@ where
                     .map_err(|e| format!("{} silinemedi: {e}", entry.file_name))?;
                 deleted += 1;
             }
-        } else {
+        } else if !delete_removed {
             skipped_removed = diff.removed.len();
         }
     }
 
-    progress(SyncProgress {
-        stage: "done",
-        file_name: String::new(),
-        index: total_files,
-        total_files,
-        downloaded_bytes: total_bytes,
-        total_bytes,
-        percent: 100,
-    });
+    if !cancelled {
+        progress(SyncProgress {
+            stage: "done",
+            file_name: String::new(),
+            index: total_files,
+            total_files,
+            downloaded_bytes: total_bytes,
+            total_bytes,
+            percent: 100,
+        });
+    }
 
     Ok(SyncSummary {
         downloaded: downloaded_count,
         deleted,
-        cancelled: false,
+        cancelled,
         skipped_removed,
+        completed,
+        failed,
+        remaining,
     })
 }
 
@@ -489,10 +514,13 @@ mod tests {
         .unwrap();
         server.join().unwrap();
 
-        assert_eq!(
-            summary,
-            SyncSummary { downloaded: 2, deleted: 1, cancelled: false, skipped_removed: 0 }
-        );
+        assert_eq!(summary.downloaded, 2);
+        assert_eq!(summary.deleted, 1);
+        assert!(!summary.cancelled);
+        assert_eq!(summary.skipped_removed, 0);
+        assert_eq!(summary.completed, vec!["mod-a.jar", "mod-b.jar"]);
+        assert!(summary.failed.is_empty());
+        assert!(summary.remaining.is_empty());
         assert_eq!(fs::read(dir.join("mod-a.jar")).unwrap(), yeni_a);
         assert_eq!(fs::read(dir.join("mod-b.jar")).unwrap(), yeni_b);
         assert!(!dir.join("fazla.jar").exists());
@@ -528,17 +556,26 @@ mod tests {
         )]);
 
         let cancel = AtomicBool::new(false);
-        let result = tauri::async_runtime::block_on(sync_mods_core(
+        let summary = tauri::async_runtime::block_on(sync_mods_core(
             &dir,
             &manifest,
             true,
             &cancel,
             &|_: SyncProgress| {},
-        ));
+        ))
+        .unwrap();
         server.join().unwrap();
 
-        let error = result.unwrap_err();
-        assert!(error.contains("SHA-256"), "beklenmeyen hata: {error}");
+        // Tek dosya hatası artık işlemi durdurmaz; failed listesinde raporlanır
+        assert_eq!(summary.downloaded, 0);
+        assert!(summary.completed.is_empty());
+        assert_eq!(summary.failed.len(), 1);
+        assert_eq!(summary.failed[0].file_name, "mod-a.jar");
+        assert!(
+            summary.failed[0].error.contains("SHA-256"),
+            "beklenmeyen hata: {}",
+            summary.failed[0].error
+        );
         assert!(!dir.join("mod-a.jar").exists());
         assert!(!dir.join("mod-a.jar.part").exists());
 
@@ -568,7 +605,59 @@ mod tests {
         assert!(summary.cancelled);
         assert_eq!(summary.downloaded, 0);
         assert_eq!(summary.deleted, 0);
+        assert_eq!(summary.remaining, vec!["mod-a.jar"]);
         assert!(!dir.join("mod-a.jar").exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tek_dosya_hatasi_digerlerini_engellemez_ve_silmeyi_durdurur() {
+        let dir = temp_dir("kismi-hata");
+        // Manifest'te olmayan yerel dosya: hata olduğu için silinmemeli
+        fs::write(dir.join("fazla.jar"), b"dokunma").unwrap();
+
+        let served = b"basarili mod icerigi".to_vec();
+        let (base, server) = start_server(vec![served.clone()]);
+
+        let manifest = test_manifest(vec![
+            manifest_mod(
+                "a-bozuk.jar",
+                &hash_bytes(b"x"),
+                10,
+                "http://127.0.0.1:1/ulasilamaz.jar", // bağlantı reddedilir
+            ),
+            manifest_mod(
+                "b-iyi.jar",
+                &hash_bytes(&served),
+                served.len() as u64,
+                &format!("{base}/b-iyi.jar"),
+            ),
+        ]);
+
+        let cancel = AtomicBool::new(false);
+        let summary = tauri::async_runtime::block_on(sync_mods_core(
+            &dir,
+            &manifest,
+            true, // silme onayı var ama hata nedeniyle silinmemeli
+            &cancel,
+            &|_: SyncProgress| {},
+        ))
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(summary.downloaded, 1);
+        assert_eq!(summary.completed, vec!["b-iyi.jar"]);
+        assert_eq!(summary.failed.len(), 1);
+        assert_eq!(summary.failed[0].file_name, "a-bozuk.jar");
+        assert!(!summary.cancelled);
+        // Hata varken kaldırılacaklara dokunulmaz
+        assert_eq!(summary.deleted, 0);
+        assert!(dir.join("fazla.jar").exists());
+
+        assert_eq!(fs::read(dir.join("b-iyi.jar")).unwrap(), served);
+        assert!(!dir.join("a-bozuk.jar").exists());
+        assert!(!dir.join("a-bozuk.jar.part").exists());
 
         fs::remove_dir_all(&dir).unwrap();
     }

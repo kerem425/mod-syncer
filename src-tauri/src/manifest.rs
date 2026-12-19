@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -92,6 +94,75 @@ pub fn read_manifest(path: &Path) -> Result<Manifest, String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("manifest dosyası açılamadı ({}): {e}", path.display()))?;
     parse_manifest(&text)
+}
+
+/// Manifest indirme boyutu üst sınırı (2 MB).
+pub const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+/// Manifest indirme zaman aşımı (saniye).
+pub const MANIFEST_TIMEOUT_SECS: u64 = 30;
+
+/// Manifest URL'si yalnızca http:// veya https:// olabilir.
+pub fn validate_manifest_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Manifest URL'si boş olamaz.".to_string());
+    }
+    let lower = trimmed.to_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err("Manifest URL'si http:// veya https:// ile başlamalı.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Boyut sınırı aşıldığında dönen ortak hata.
+fn too_large_error() -> String {
+    format!("Manifest çok büyük (sınır: {} KB).", MAX_MANIFEST_BYTES / 1024)
+}
+
+/// URL'den manifest indirir: zaman aşımı, HTTP durum kontrolü, boyut sınırı ve BOM toleranslı parse.
+/// Başarılıysa (parse edilmiş manifest, ham JSON metni) döner.
+pub async fn fetch_manifest_from_url(url: &str) -> Result<(Manifest, String), String> {
+    let url = validate_manifest_url(url)?;
+
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("ModSyncer/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(MANIFEST_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| format!("HTTP istemcisi oluşturulamadı: {e}"))?;
+
+    let response = client.get(&url).send().await.map_err(|e| {
+        if e.is_timeout() {
+            format!("Manifest indirilemedi: zaman aşımı ({MANIFEST_TIMEOUT_SECS} sn)")
+        } else {
+            format!("Manifest indirilemedi: {e}")
+        }
+    })?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("Manifest indirilemedi: HTTP {}", status.as_u16()));
+    }
+
+    if let Some(length) = response.content_length() {
+        if length > MAX_MANIFEST_BYTES as u64 {
+            return Err(too_large_error());
+        }
+    }
+
+    let mut body: Vec<u8> = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("Manifest indirilirken hata: {e}"))?;
+        if body.len() + chunk.len() > MAX_MANIFEST_BYTES {
+            return Err(too_large_error());
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    let text = String::from_utf8(body).map_err(|_| "Manifest içeriği UTF-8 değil.".to_string())?;
+    let manifest = parse_manifest(&text)?;
+    Ok((manifest, text))
 }
 
 /// Bir dosyanın SHA-256 değerini küçük harfli hex olarak hesaplar (parça parça okur).
@@ -357,5 +428,80 @@ mod tests {
         let with_bom = format!("\u{feff}{SAMPLE_MANIFEST}");
         let sample = parse_manifest(&with_bom).unwrap();
         assert_eq!(sample.mods.len(), 5);
+    }
+
+    #[test]
+    fn manifest_url_dogrulamasi() {
+        assert_eq!(
+            validate_manifest_url("  https://ornek.com/manifest.json  ").unwrap(),
+            "https://ornek.com/manifest.json"
+        );
+        assert!(validate_manifest_url("http://127.0.0.1:8080/m.json").is_ok());
+        assert!(validate_manifest_url("").is_err());
+        assert!(validate_manifest_url("file:///C:/manifest.json").is_err());
+        assert!(validate_manifest_url("ftp://ornek.com/m.json").is_err());
+    }
+
+    /// Tek istek cevaplayan küçük HTTP sunucusu (testler için).
+    fn start_http_server(status_line: &'static str, body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let header = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+            stream.flush().unwrap();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn url_den_manifest_indirilir_bom_atilir() {
+        let body = format!("\u{feff}{SAMPLE_MANIFEST}").into_bytes();
+        let (base, server) = start_http_server("200 OK", body);
+
+        let result = tauri::async_runtime::block_on(fetch_manifest_from_url(&format!(
+            "{base}/manifest.json"
+        )));
+        server.join().unwrap();
+
+        let (manifest, raw) = result.unwrap();
+        assert_eq!(manifest.mods.len(), 5);
+        assert_eq!(manifest.name, "Örnek Mod Paketi");
+        assert!(raw.contains("\"mods\""));
+    }
+
+    #[test]
+    fn url_den_http_hatasi_doner() {
+        let (base, server) = start_http_server("404 Not Found", b"yok".to_vec());
+
+        let result = tauri::async_runtime::block_on(fetch_manifest_from_url(&format!(
+            "{base}/manifest.json"
+        )));
+        server.join().unwrap();
+
+        let error = result.unwrap_err();
+        assert!(error.contains("404"), "beklenmeyen hata: {error}");
+    }
+
+    #[test]
+    fn url_den_gecersiz_json_hata_doner() {
+        let (base, server) = start_http_server("200 OK", b"{ bozuk".to_vec());
+
+        let result = tauri::async_runtime::block_on(fetch_manifest_from_url(&format!(
+            "{base}/manifest.json"
+        )));
+        server.join().unwrap();
+
+        assert!(result.unwrap_err().contains("manifest.json okunamadı"));
     }
 }
