@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 type Settings = {
   modsPath: string | null;
@@ -82,6 +82,14 @@ type FetchedManifest = {
   loader: string;
   modCount: number;
   cachedPath: string;
+};
+
+type GeneratedManifest = {
+  json: string;
+  modCount: number;
+  name: string;
+  version: string;
+  savedPath: string | null;
 };
 
 // Karşılaştırma/eşitlemenin hangi manifest ile yapıldığını hatırlar
@@ -555,6 +563,8 @@ export default function App() {
             />
           )}
         </section>
+
+        <ManifestBuilder modsPath={modsPath} disabled={!isTauri} />
 
         <section className="w-full rounded-xl border border-line bg-card p-6">
           <div className="flex items-start justify-between gap-4">
@@ -1212,5 +1222,220 @@ function AiPanel({
     </section>
   );
 }
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand("copy");
+    document.body.removeChild(area);
+  }
+}
+
+function ManifestBuilder({ modsPath, disabled }: { modsPath: string | null; disabled: boolean }) {
+  const [name, setName] = useState("Mod Paketi");
+  const [version, setVersion] = useState("1.0.0");
+  const [minecraftVersion, setMinecraftVersion] = useState("1.21.1");
+  const [loader, setLoader] = useState("neoforge");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [defaultSide, setDefaultSide] = useState("both");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<GeneratedManifest | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
+
+  const canRun = !disabled && !!modsPath && !busy;
+
+  async function run(outputPath: string | null) {
+    if (!modsPath) return null;
+    setBusy(true);
+    setError(null);
+    setInfo(null);
+    try {
+      const generated = await invoke<GeneratedManifest>("generate_manifest", {
+        modsDir: modsPath,
+        outputPath,
+        name,
+        version,
+        minecraftVersion,
+        loader,
+        baseUrl,
+        defaultSide,
+        sideOverrides: null,
+      });
+      setResult(generated);
+      return generated;
+    } catch (err) {
+      setError(`Manifest oluşturulamadı: ${err}`);
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveManifest() {
+    if (!modsPath) return;
+    const base = modsPath.replace(/[\\/]+$/, "");
+    const target = await save({
+      title: "manifest.json kaydet",
+      defaultPath: `${base}/manifest.json`,
+      filters: [{ name: "Manifest (JSON)", extensions: ["json"] }],
+    });
+    if (!target) return;
+    const generated = await run(target);
+    if (generated) {
+      setInfo(`${generated.modCount} mod yazıldı: ${generated.savedPath ?? target}`);
+    }
+  }
+
+  async function copyManifest() {
+    const generated = await run(null);
+    if (!generated) return;
+    await copyText(generated.json);
+    setInfo(`Panoya kopyalandı (${generated.modCount} mod).`);
+  }
+
+  return (
+    <section className="w-full rounded-xl border border-line bg-card p-6">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h2 className="text-base font-medium text-slate-100">Manifest Oluştur</h2>
+          <p className="mt-1 text-sm text-slate-400">
+            Seçili mods klasöründeki .jar dosyalarından manifest.json üretir (dosya adı, boyut,
+            SHA-256, URL).
+          </p>
+        </div>
+        <div className="flex shrink-0 gap-2">
+          <button
+            type="button"
+            onClick={() => void copyManifest()}
+            disabled={!canRun}
+            className="rounded-lg border border-line px-3 py-2 text-xs text-slate-300 transition-colors hover:border-sky-500/60 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Kopyala
+          </button>
+          <button
+            type="button"
+            onClick={() => void saveManifest()}
+            disabled={!canRun}
+            className="rounded-lg border border-line bg-base px-4 py-2 text-sm font-medium text-slate-100 transition-colors hover:border-sky-500/60 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {busy ? "Oluşturuluyor..." : "Manifest Kaydet"}
+          </button>
+        </div>
+      </div>
+
+      {!modsPath ? (
+        <p className="mt-4 text-sm text-slate-400">Önce yukarıdan mods klasörünü seçin.</p>
+      ) : (
+        <>
+          <div className="mt-4 grid grid-cols-2 gap-3">
+            <label className="text-xs text-slate-400">
+              Paket adı
+              <input
+                type="text"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                disabled={disabled || busy}
+                className="mt-1 w-full rounded-lg border border-line bg-base px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
+              />
+            </label>
+            <label className="text-xs text-slate-400">
+              Sürüm
+              <input
+                type="text"
+                value={version}
+                onChange={(event) => setVersion(event.target.value)}
+                disabled={disabled || busy}
+                className="mt-1 w-full rounded-lg border border-line bg-base px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
+              />
+            </label>
+            <label className="text-xs text-slate-400">
+              Minecraft sürümü
+              <input
+                type="text"
+                value={minecraftVersion}
+                onChange={(event) => setMinecraftVersion(event.target.value)}
+                disabled={disabled || busy}
+                className="mt-1 w-full rounded-lg border border-line bg-base px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
+              />
+            </label>
+            <label className="text-xs text-slate-400">
+              Loader
+              <select
+                value={loader}
+                onChange={(event) => setLoader(event.target.value)}
+                disabled={disabled || busy}
+                className="mt-1 w-full rounded-lg border border-line bg-base px-3 py-2 text-sm text-slate-100 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
+              >
+                <option value="neoforge">neoforge</option>
+                <option value="fabric">fabric</option>
+                <option value="forge">forge</option>
+                <option value="quilt">quilt</option>
+              </select>
+            </label>
+            <label className="col-span-2 text-xs text-slate-400">
+              Temel indirme URL'si (baseUrl)
+              <input
+                type="url"
+                value={baseUrl}
+                onChange={(event) => setBaseUrl(event.target.value)}
+                placeholder="https://ornek.com/mods"
+                disabled={disabled || busy}
+                className="mt-1 w-full rounded-lg border border-line bg-base px-3 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
+              />
+            </label>
+            <label className="col-span-2 text-xs text-slate-400">
+              Varsayılan side
+              <select
+                value={defaultSide}
+                onChange={(event) => setDefaultSide(event.target.value)}
+                disabled={disabled || busy}
+                className="mt-1 w-full rounded-lg border border-line bg-base px-3 py-2 text-sm text-slate-100 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
+              >
+                <option value="both">both (her ikisi)</option>
+                <option value="client">client (yalnızca istemci)</option>
+                <option value="server">server (yalnızca sunucu)</option>
+              </select>
+            </label>
+          </div>
+
+          <p className="mt-2 text-xs text-slate-400">
+            Varsayılan both iken bilinen client-only modlar (sodium, jei, appleskin...) otomatik
+            olarak client işaretlenir.
+          </p>
+
+          {error && (
+            <div className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-300">
+              {error}
+            </div>
+          )}
+
+          {info && (
+            <div className="mt-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm break-all text-emerald-300">
+              {info}
+            </div>
+          )}
+
+          {result && (
+            <details className="mt-3 rounded-lg border border-line bg-base px-4 py-3">
+              <summary className="cursor-pointer text-sm text-slate-300">
+                Üretilen manifest ({result.modCount} mod)
+              </summary>
+              <pre className="mt-2 max-h-56 overflow-auto font-mono text-[11px] whitespace-pre-wrap text-slate-300">
+                {result.json.length > 4000 ? `${result.json.slice(0, 4000)}\n...` : result.json}
+              </pre>
+            </details>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 
 

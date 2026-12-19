@@ -6,6 +6,7 @@ mod manifest;
 mod sync;
 mod sync_log;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -337,6 +338,91 @@ async fn summarize_crash(
     Ok(response)
 }
 
+/// Manifest oluşturucu sonucu.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeneratedManifest {
+    /// Üretilen manifest JSON metni (kopyalamak için).
+    json: String,
+    mod_count: usize,
+    name: String,
+    version: String,
+    /// `output_path` verildiyse dosyanın yazıldığı yol.
+    saved_path: Option<String>,
+}
+
+/// `mods/` klasöründeki .jar dosyalarından manifest üretir.
+/// `output_path` verilirse diske yazar; verilmezse sadece JSON metni döner.
+#[tauri::command]
+async fn generate_manifest(
+    app: AppHandle,
+    mods_dir: String,
+    output_path: Option<String>,
+    name: String,
+    version: String,
+    minecraft_version: String,
+    loader: String,
+    base_url: String,
+    default_side: Option<String>,
+    side_overrides: Option<HashMap<String, String>>,
+) -> Result<GeneratedManifest, String> {
+    let side = default_side.unwrap_or_else(|| "both".to_string());
+    let output = output_path.filter(|p| !p.trim().is_empty());
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let manifest = manifest::generate_manifest(
+            Path::new(&mods_dir),
+            &name,
+            &version,
+            &minecraft_version,
+            &loader,
+            &base_url,
+            &side,
+            side_overrides.as_ref(),
+        )?;
+
+        let json = manifest::manifest_to_json(&manifest)?;
+        let saved_path = match &output {
+            Some(path) => {
+                manifest::write_manifest(Path::new(path), &manifest)?;
+                Some(path.clone())
+            }
+            None => None,
+        };
+
+        Ok(GeneratedManifest {
+            json,
+            mod_count: manifest.mods.len(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            saved_path,
+        })
+    })
+    .await
+    .map_err(|e| format!("manifest oluşturma iptal edildi: {e}"))?;
+
+    match &result {
+        Ok(generated) => append_log(
+            &app,
+            "INFO",
+            &format!(
+                "Manifest oluşturuldu: {} v{} ({} mod{})",
+                generated.name,
+                generated.version,
+                generated.mod_count,
+                generated
+                    .saved_path
+                    .as_deref()
+                    .map(|p| format!(", kaydedildi: {p}"))
+                    .unwrap_or_default()
+            ),
+        ),
+        Err(error) => append_log(&app, "ERROR", &format!("Manifest oluşturma hatası: {error}")),
+    }
+
+    result
+}
+
 /// URL'den çekilen manifest bilgisi.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -384,7 +470,8 @@ fn main() {
             read_recent_logs,
             open_log_folder,
             generate_changelog,
-            summarize_crash
+            summarize_crash,
+            generate_manifest
         ])
         .run(tauri::generate_context!())
         .expect("Mod Syncer başlatılırken hata oluştu");

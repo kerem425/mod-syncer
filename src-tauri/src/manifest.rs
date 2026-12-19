@@ -304,6 +304,137 @@ pub fn compare_mods(mods_dir: &Path, manifest: &Manifest) -> Result<Diff, String
     Ok(diff)
 }
 
+/// Yalnızca istemcide anlamı olan, yaygın bilinen modlar (side tahmini için sezgisel).
+pub const KNOWN_CLIENT_ONLY: &[&str] = &[
+    "sodium",
+    "iris",
+    "jei",
+    "appleskin",
+    "mousetweaks",
+    "mouse-tweaks",
+    "journeymap",
+    "entityculling",
+    "immediatelyfast",
+    "particlerain",
+    "sound-physics",
+    "notenoughanimations",
+    "chat_heads",
+    "armorposer",
+    "locatorbar",
+];
+
+/// Side değerini `client` | `server` | `both` olarak normalize eder (bilinmeyen → `both`).
+pub fn normalize_side(side: &str) -> String {
+    match side.trim().to_ascii_lowercase().as_str() {
+        "client" => "client".to_string(),
+        "server" => "server".to_string(),
+        _ => "both".to_string(),
+    }
+}
+
+/// `{base_url}/{file_name}` birleştirir (sondaki `/` tekrarlanmaz).
+pub fn join_url(base_url: &str, file_name: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return file_name.to_string();
+    }
+    format!("{base}/{file_name}")
+}
+
+/// Dosya için side belirler: `side_overrides` > bilinen client-only listesi > `default_side`.
+pub fn resolve_side(
+    file_name: &str,
+    default_side: &str,
+    side_overrides: Option<&HashMap<String, String>>,
+) -> String {
+    let key = file_name.to_lowercase();
+
+    if let Some(map) = side_overrides {
+        if let Some((_, value)) = map
+            .iter()
+            .find(|(name, _)| name.to_lowercase() == key)
+        {
+            return normalize_side(value);
+        }
+    }
+
+    let base = normalize_side(default_side);
+    if base == "both" {
+        for known in KNOWN_CLIENT_ONLY {
+            if key.contains(known) {
+                return "client".to_string();
+            }
+        }
+    }
+    base
+}
+
+/// Seçili `mods/` klasöründeki `.jar` dosyalarından manifest üretir:
+/// dosya adı, boyut, SHA-256 ve `{base_url}/{fileName}` URL'si; listeler ada göre sıralıdır.
+pub fn generate_manifest(
+    mods_dir: &Path,
+    name: &str,
+    version: &str,
+    minecraft_version: &str,
+    loader: &str,
+    base_url: &str,
+    default_side: &str,
+    side_overrides: Option<&HashMap<String, String>>,
+) -> Result<Manifest, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Paket adı boş olamaz.".to_string());
+    }
+    let loader = loader.trim();
+    if loader.is_empty() {
+        return Err("Loader boş olamaz.".to_string());
+    }
+
+    let mut entries = scan_local_mods(mods_dir)?;
+    entries.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
+
+    let mods = entries
+        .into_iter()
+        .map(|entry| ManifestMod {
+            url: join_url(base_url, &entry.file_name),
+            side: Some(resolve_side(&entry.file_name, default_side, side_overrides)),
+            file_name: entry.file_name,
+            sha256: entry.sha256,
+            size: entry.size,
+        })
+        .collect();
+
+    Ok(Manifest {
+        name: name.to_string(),
+        version: version.trim().to_string(),
+        minecraft_version: minecraft_version.trim().to_string(),
+        loader: loader.to_string(),
+        mods,
+    })
+}
+
+/// Manifest'i okunaklı (pretty) JSON metnine çevirir.
+pub fn manifest_to_json(manifest: &Manifest) -> Result<String, String> {
+    let mut text = serde_json::to_string_pretty(manifest)
+        .map_err(|e| format!("manifest JSON'a çevrilemedi: {e}"))?;
+    text.push('\n');
+    Ok(text)
+}
+
+/// Manifest'i diske yazar ve yazılan JSON metnini döndürür (üst klasör gerekirse oluşturulur).
+pub fn write_manifest(path: &Path, manifest: &Manifest) -> Result<String, String> {
+    let json = manifest_to_json(manifest)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("klasör oluşturulamadı ({}): {e}", parent.display()))?;
+        }
+    }
+    fs::write(path, &json)
+        .map_err(|e| format!("manifest yazılamadı ({}): {e}", path.display()))?;
+    Ok(json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,6 +634,162 @@ mod tests {
         let (all, skipped_none) = filter_manifest_for_side(&manifest, true);
         assert_eq!(all.mods.len(), 5);
         assert!(skipped_none.is_empty());
+    }
+
+    #[test]
+    fn bos_klasorden_bos_manifest_uretilir() {
+        let dir = temp_dir("gen-bos");
+        let manifest = generate_manifest(
+            &dir,
+            "Bos Paket",
+            "1.0.0",
+            "1.21.1",
+            "neoforge",
+            "https://example.com/mods",
+            "both",
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(manifest.name, "Bos Paket");
+        assert_eq!(manifest.version, "1.0.0");
+        assert_eq!(manifest.minecraft_version, "1.21.1");
+        assert_eq!(manifest.loader, "neoforge");
+        assert!(manifest.mods.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn klasorden_manifest_uretir_siralar_hash_ve_url_dogru() {
+        let dir = temp_dir("gen-dolu");
+        let a = write_file(&dir, "zeta-mod.jar", b"zeta icerik");
+        let b = write_file(&dir, "Alpha-Mod.jar", b"alpha icerigi");
+        fs::write(dir.join("notlar.txt"), b"jar degil").unwrap();
+        fs::create_dir_all(dir.join("alt-klasor.jar")).unwrap(); // klasör: atlanmalı
+
+        let manifest = generate_manifest(
+            &dir,
+            "  Deneme Paketi  ",
+            " 2.3.0 ",
+            "1.21.1",
+            " fabric ",
+            "https://ornek.com/mods/", // sondaki / tekrarlanmamalı
+            "both",
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(manifest.name, "Deneme Paketi");
+        assert_eq!(manifest.version, "2.3.0");
+        assert_eq!(manifest.loader, "fabric");
+        // Ada göre (küçük harf duyarsız) sıralı, sadece .jar dosyaları
+        let names: Vec<&str> = manifest.mods.iter().map(|m| m.file_name.as_str()).collect();
+        assert_eq!(names, vec!["Alpha-Mod.jar", "zeta-mod.jar"]);
+
+        let zeta = manifest.mods.iter().find(|m| m.file_name == "zeta-mod.jar").unwrap();
+        assert_eq!(zeta.sha256, a.sha256);
+        assert_eq!(zeta.size, a.size);
+        assert_eq!(zeta.url, "https://ornek.com/mods/zeta-mod.jar");
+        assert_eq!(zeta.side.as_deref(), Some("both"));
+
+        let alpha = manifest.mods.iter().find(|m| m.file_name == "Alpha-Mod.jar").unwrap();
+        assert_eq!(alpha.sha256, b.sha256);
+        assert_eq!(alpha.url, "https://ornek.com/mods/Alpha-Mod.jar");
+
+        // JSON gidiş-dönüşü: üretilen JSON tekrar parse edilebilmeli
+        let json = manifest_to_json(&manifest).unwrap();
+        let parsed = parse_manifest(&json).unwrap();
+        assert_eq!(parsed.mods.len(), 2);
+        assert_eq!(parsed.name, "Deneme Paketi");
+        assert!(json.contains("\"minecraftVersion\": \"1.21.1\""));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn url_birlestirme_ve_base_url_bos() {
+        assert_eq!(join_url("https://a.com/mods", "x.jar"), "https://a.com/mods/x.jar");
+        assert_eq!(join_url("https://a.com/mods/", "x.jar"), "https://a.com/mods/x.jar");
+        assert_eq!(join_url("https://a.com/mods///", "x.jar"), "https://a.com/mods/x.jar");
+        assert_eq!(join_url("  https://a.com/mods  ", "x.jar"), "https://a.com/mods/x.jar");
+        assert_eq!(join_url("", "x.jar"), "x.jar");
+    }
+
+    #[test]
+    fn side_varsayilani_override_ve_bilinen_modlar() {
+        assert_eq!(normalize_side("CLIENT"), "client");
+        assert_eq!(normalize_side(" server "), "server");
+        assert_eq!(normalize_side("bilinmeyen"), "both");
+        assert_eq!(normalize_side(""), "both");
+
+        // Varsayılan both: bilinen client-only mod otomatik client olur
+        assert_eq!(resolve_side("sodium-neoforge-0.8.12.jar", "both", None), "client");
+        assert_eq!(resolve_side("create-1.21.1-6.0.10.jar", "both", None), "both");
+        // Varsayılan server seçildiyse bilinen liste devreye girmez
+        assert_eq!(resolve_side("sodium-neoforge-0.8.12.jar", "server", None), "server");
+
+        // Override her şeyi ezer (dosya adı büyük/küçük harf duyarsız)
+        let mut overrides = HashMap::new();
+        overrides.insert("SODIUM-NEOFORGE-0.8.12.JAR".to_string(), "server".to_string());
+        overrides.insert("create-1.21.1-6.0.10.jar".to_string(), "client".to_string());
+        assert_eq!(
+            resolve_side("sodium-neoforge-0.8.12.jar", "both", Some(&overrides)),
+            "server"
+        );
+        assert_eq!(
+            resolve_side("create-1.21.1-6.0.10.jar", "both", Some(&overrides)),
+            "client"
+        );
+    }
+
+    #[test]
+    fn manifest_yazilir_ve_tekrar_okunur() {
+        let dir = temp_dir("gen-yaz");
+        write_file(&dir, "mod-a.jar", b"a");
+        let manifest = generate_manifest(
+            &dir,
+            "Yazma Testi",
+            "1.0.0",
+            "1.21.1",
+            "neoforge",
+            "https://ornek.com/m",
+            "both",
+            None,
+        )
+        .unwrap();
+
+        let target = dir.join("cikti").join("manifest.json");
+        let json = write_manifest(&target, &manifest).unwrap();
+        assert!(target.exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), json);
+        let read = read_manifest(&target).unwrap();
+        assert_eq!(read.mods.len(), 1);
+        assert_eq!(read.mods[0].file_name, "mod-a.jar");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gecersiz_girdiler_reddedilir() {
+        let dir = temp_dir("gen-hata");
+        let base = |name: &str, loader: &str| {
+            generate_manifest(&dir, name, "1.0.0", "1.21.1", loader, "https://a.com", "both", None)
+        };
+        assert!(base("  ", "neoforge").unwrap_err().contains("Paket adı"));
+        assert!(base("Paket", "  ").unwrap_err().contains("Loader"));
+
+        let missing = dir.join("olmayan");
+        assert!(generate_manifest(
+            &missing,
+            "Paket",
+            "1.0.0",
+            "1.21.1",
+            "neoforge",
+            "https://a.com",
+            "both",
+            None
+        )
+        .is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

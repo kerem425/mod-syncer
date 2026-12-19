@@ -174,6 +174,20 @@ karşılaştırma ve eşitlemeden çıkarır; atlanan dosyalar arayüzde uyarı 
 (`/v1/chat/completions`), istekler oraya gider; istek başarısız olursa otomatik olarak yerel
 kurallara düşülür ve uyarı notu gösterilir.
 
+## Manifest oluşturucu
+
+**Manifest Oluştur** bölümü, seçili `mods/` klasöründeki `.jar` dosyalarından manifest üretir:
+
+- Paket adı, sürüm, Minecraft sürümü, loader, `baseUrl` ve varsayılan `side` alanları girilir.
+- Her mod için `fileName`, `size`, `sha256` ve `{baseUrl}/{fileName}` URL'si yazılır; liste
+  ada göre (küçük harf duyarsız) sıralanır, `.jar` dışındaki dosyalar ve alt klasörler atlanır.
+- `side`: `sideOverrides` haritası (dosya adı → client/server/both) en yüksek önceliğe sahiptir;
+  varsayılan `both` iken bilinen istemci modları (`sodium`, `jei`, `appleskin`, …) otomatik
+  `client` işaretlenir.
+- **Manifest Kaydet** (kaydetme dialog'u) veya **Kopyala** (JSON'u panoya) aksiyonları.
+
+Komut: `generate_manifest(mods_dir, output_path?, name, version, minecraft_version, loader, base_url, default_side?, side_overrides?)`
+
 ## Durum
 
 - [x] Adım 1: Temel iskelet + koyu tema
@@ -182,3 +196,4 @@ kurallara düşülür ve uyarı notu gösterilir.
 - [x] Adım 4: Güvenli indirme/silme, ilerleme ve iptal
 - [x] Adım 5: URL'den manifest, tekrar deneme akışı, release paketleme
 - [x] Adım 6: AI log/yama notu yardımcısı, side filtresi, sync.log
+- [x] Adım 7: mods klasöründen otomatik manifest oluşturucu
