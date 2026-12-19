@@ -6,6 +6,9 @@ import { open } from "@tauri-apps/plugin-dialog";
 type Settings = {
   modsPath: string | null;
   manifestUrl: string | null;
+  aiEndpoint?: string | null;
+  aiModel?: string | null;
+  aiApiKey?: string | null;
 };
 
 type DiffEntry = {
@@ -27,6 +30,22 @@ type CompareResult = {
   minecraftVersion: string;
   loader: string;
   diff: Diff;
+  skippedServerMods: string[];
+  modNames: string[];
+};
+
+type ChangelogResponse = {
+  text: string;
+  source: "rules" | "ai";
+  note?: string;
+};
+
+type CrashSummaryResponse = {
+  summary: string;
+  suspectMod: string | null;
+  advice: string;
+  source: "rules" | "ai";
+  note?: string;
 };
 
 type SyncStage = "download" | "verify" | "delete" | "done";
@@ -89,6 +108,12 @@ export default function App() {
   const [progress, setProgress] = useState<SyncProgress | null>(null);
   const [syncSummary, setSyncSummary] = useState<SyncSummary | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  // Side filtresi: varsayılan açık (sunucuya özel modlar atlanır)
+  const [onlyClient, setOnlyClient] = useState(true);
+  const [aiEndpoint, setAiEndpoint] = useState("");
+  const [aiModel, setAiModel] = useState("");
+  const [aiApiKey, setAiApiKey] = useState("");
+  const [recentLogs, setRecentLogs] = useState<string[]>([]);
 
   // Rust tarafından yayınlanan ilerleme event'lerini dinle
   useEffect(() => {
@@ -101,6 +126,12 @@ export default function App() {
     };
   }, []);
 
+  // Karşılaştırma veya eşitleme bitince son logları yenile
+  useEffect(() => {
+    if (!comparing && !syncing) void refreshLogs();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [comparing, syncing]);
+
   useEffect(() => {
     if (!isTauri) {
       setLoading(false);
@@ -111,6 +142,10 @@ export default function App() {
       try {
         const settings = await invoke<Settings>("load_settings");
         setManifestUrlInput(settings.manifestUrl ?? "");
+        setAiEndpoint(settings.aiEndpoint ?? "");
+        setAiModel(settings.aiModel ?? "");
+        setAiApiKey(settings.aiApiKey ?? "");
+        void refreshLogs();
         if (settings.modsPath) {
           setModsPath(settings.modsPath);
           return;
@@ -122,7 +157,13 @@ export default function App() {
           setModsPath(detected);
           setAutoDetected(true);
           await invoke("save_settings", {
-            settings: { modsPath: detected, manifestUrl: settings.manifestUrl ?? null },
+            settings: {
+              modsPath: detected,
+              manifestUrl: settings.manifestUrl ?? null,
+              aiEndpoint: settings.aiEndpoint ?? null,
+              aiModel: settings.aiModel ?? null,
+              aiApiKey: settings.aiApiKey ?? null,
+            },
           });
         }
       } catch (error) {
@@ -135,12 +176,44 @@ export default function App() {
     init();
   }, []);
 
-  // Ayarları (modsPath + manifestUrl birlikte) kalıcı olarak kaydeder.
-  async function persistSettings(next: { modsPath?: string | null; manifestUrl?: string | null }) {
-    const path = next.modsPath !== undefined ? next.modsPath : modsPath;
-    const url =
-      next.manifestUrl !== undefined ? next.manifestUrl : manifestUrlInput.trim() || null;
-    await invoke("save_settings", { settings: { modsPath: path, manifestUrl: url } });
+  // Ayarları (tüm alanlar birlikte) kalıcı olarak kaydeder.
+  async function persistSettings(next: Partial<Settings>) {
+    const payload = {
+      modsPath: next.modsPath !== undefined ? next.modsPath : modsPath,
+      manifestUrl:
+        next.manifestUrl !== undefined ? next.manifestUrl : manifestUrlInput.trim() || null,
+      aiEndpoint: next.aiEndpoint !== undefined ? next.aiEndpoint : aiEndpoint.trim() || null,
+      aiModel: next.aiModel !== undefined ? next.aiModel : aiModel.trim() || null,
+      aiApiKey: next.aiApiKey !== undefined ? next.aiApiKey : aiApiKey.trim() || null,
+    };
+    await invoke("save_settings", { settings: payload });
+  }
+
+  // AI bağlantı ayarlarını kaydeder.
+  async function saveAiSettings(endpoint: string, model: string, key: string) {
+    setAiEndpoint(endpoint);
+    setAiModel(model);
+    setAiApiKey(key);
+    await persistSettings({ aiEndpoint: endpoint || null, aiModel: model || null, aiApiKey: key || null });
+  }
+
+  // sync.log dosyasının son satırlarını yeniler.
+  async function refreshLogs() {
+    if (!isTauri) return;
+    try {
+      const lines = await invoke<string[]>("read_recent_logs", { maxLines: 20 });
+      setRecentLogs(lines);
+    } catch {
+      // log okunamazsa arayüzü bozma
+    }
+  }
+
+  async function openLogFolder() {
+    try {
+      await invoke("open_log_folder");
+    } catch (error) {
+      setMessage(`Log klasörü açılamadı: ${error}`);
+    }
   }
 
   async function chooseFolder() {
@@ -182,15 +255,20 @@ export default function App() {
 
   async function runCompare(source: ManifestSource, dir: string) {
     if (source.kind === "file") {
-      return invoke<CompareResult>("compare_mods", { modsDir: dir, manifestPath: source.path });
+      return invoke<CompareResult>("compare_mods", {
+        modsDir: dir,
+        manifestPath: source.path,
+        onlyClient,
+      });
     }
     if (source.kind === "url") {
       return invoke<CompareResult>("compare_mods", {
         modsDir: dir,
         manifestPath: source.cachedPath,
+        onlyClient,
       });
     }
-    return invoke<CompareResult>("compare_sample", { modsDir: dir });
+    return invoke<CompareResult>("compare_sample", { modsDir: dir, onlyClient });
   }
 
   async function compareWithManifest() {
@@ -276,6 +354,7 @@ export default function App() {
         manifestPath:
           source.kind === "sample" ? null : source.kind === "file" ? source.path : source.cachedPath,
         deleteRemoved,
+        onlyClient,
       });
       setSyncSummary(summary);
     } catch (error) {
@@ -420,6 +499,27 @@ export default function App() {
             </button>
           </div>
 
+          <label className="mt-3 flex items-start gap-2 text-sm text-slate-300">
+            <input
+              type="checkbox"
+              checked={onlyClient}
+              disabled={!isTauri || comparing || syncing}
+              onChange={(event) => {
+                setOnlyClient(event.target.checked);
+                // Filtre değişince eski karşılaştırma sonucu geçersiz olur
+                resetCompare();
+              }}
+              className="mt-0.5 h-4 w-4 accent-sky-500"
+            />
+            <span>
+              Sadece client/both modları göster
+              <span className="mt-0.5 block text-xs text-slate-400">
+                Sunucuya özel (side=server) modlar karşılaştırmaya ve eşitlemeye dahil
+                edilmez.
+              </span>
+            </span>
+          </label>
+
           <div className="mt-5">
             {comparing ? (
               <div className="rounded-lg border border-line bg-base px-4 py-3 text-sm text-slate-400">
@@ -455,6 +555,70 @@ export default function App() {
             />
           )}
         </section>
+
+        <section className="w-full rounded-xl border border-line bg-card p-6">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h2 className="text-base font-medium text-slate-100">Kayıtlar</h2>
+              <p className="mt-1 text-sm text-slate-400">
+                Son işlem ve hatalar: <span className="font-mono text-xs">sync.log</span>{" "}
+                (%APPDATA%\com.modsyncer.app)
+              </p>
+            </div>
+            <div className="flex shrink-0 gap-2">
+              <button
+                type="button"
+                onClick={() => void refreshLogs()}
+                disabled={!isTauri}
+                className="rounded-lg border border-line px-3 py-1.5 text-xs text-slate-300 transition-colors hover:border-sky-500/60 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Yenile
+              </button>
+              <button
+                type="button"
+                onClick={() => void openLogFolder()}
+                disabled={!isTauri}
+                className="rounded-lg border border-line bg-base px-3 py-1.5 text-xs text-slate-300 transition-colors hover:border-sky-500/60 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Log Klasörünü Aç
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-4">
+            {recentLogs.length === 0 ? (
+              <div className="rounded-lg border border-line bg-base px-4 py-3 text-sm text-slate-400">
+                Henüz kayıt yok.
+              </div>
+            ) : (
+              <ul className="max-h-44 space-y-0.5 overflow-y-auto rounded-lg border border-line bg-base px-4 py-3 font-mono text-[11px] leading-relaxed">
+                {recentLogs.map((line, index) => (
+                  <li
+                    key={index}
+                    className={
+                      line.includes("ERROR")
+                        ? "break-all text-red-300"
+                        : line.includes("WARN")
+                          ? "break-all text-amber-300"
+                          : "break-all text-slate-400"
+                    }
+                  >
+                    {line}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+
+        <AiPanel
+          result={compareResult}
+          aiEndpoint={aiEndpoint}
+          aiModel={aiModel}
+          aiApiKey={aiApiKey}
+          onSaveAi={saveAiSettings}
+          disabled={!isTauri}
+        />
         </div>
       </main>
     </div>
@@ -471,6 +635,15 @@ function CompareView({ result }: { result: CompareResult }) {
       <p className="text-xs text-slate-400">
         {result.name} · v{result.version} · {result.minecraftVersion} · {result.loader}
       </p>
+
+      {result.skippedServerMods.length > 0 && (
+        <div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+          {result.skippedServerMods.length} sunucuya özel mod filtre nedeniyle atlandı:{" "}
+          <span className="font-mono break-all text-xs">
+            {result.skippedServerMods.join(", ")}
+          </span>
+        </div>
+      )}
 
       {clean ? (
         <div className="mt-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-300">
@@ -793,4 +966,251 @@ function SummaryFileList({
     </div>
   );
 }
+
+function AiPanel({
+  result,
+  aiEndpoint,
+  aiModel,
+  aiApiKey,
+  onSaveAi,
+  disabled,
+}: {
+  result: CompareResult | null;
+  aiEndpoint: string;
+  aiModel: string;
+  aiApiKey: string;
+  onSaveAi: (endpoint: string, model: string, key: string) => Promise<void>;
+  disabled: boolean;
+}) {
+  const [changelog, setChangelog] = useState<ChangelogResponse | null>(null);
+  const [changelogBusy, setChangelogBusy] = useState(false);
+  const [copyLabel, setCopyLabel] = useState("Kopyala");
+  const [crashText, setCrashText] = useState("");
+  const [crashBusy, setCrashBusy] = useState(false);
+  const [crashResult, setCrashResult] = useState<CrashSummaryResponse | null>(null);
+  const [crashError, setCrashError] = useState<string | null>(null);
+  const [endpoint, setEndpoint] = useState(aiEndpoint);
+  const [model, setModel] = useState(aiModel);
+  const [apiKey, setApiKey] = useState(aiApiKey);
+  const [saveMsg, setSaveMsg] = useState<string | null>(null);
+
+  async function makeChangelog() {
+    if (!result) return;
+    setChangelogBusy(true);
+    try {
+      const response = await invoke<ChangelogResponse>("generate_changelog", { result });
+      setChangelog(response);
+    } catch (error) {
+      setChangelog({ text: `Yama notu üretilemedi: ${error}`, source: "rules" });
+    } finally {
+      setChangelogBusy(false);
+    }
+  }
+
+  async function copyChangelog() {
+    if (!changelog) return;
+    try {
+      await navigator.clipboard.writeText(changelog.text);
+    } catch {
+      // Pano API'si reddederse eski yönteme düş
+      const area = document.createElement("textarea");
+      area.value = changelog.text;
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      document.body.removeChild(area);
+    }
+    setCopyLabel("Kopyalandı ✓");
+    window.setTimeout(() => setCopyLabel("Kopyala"), 1500);
+  }
+
+  async function analyzeCrash() {
+    if (!crashText.trim()) return;
+    setCrashBusy(true);
+    setCrashError(null);
+    try {
+      const response = await invoke<CrashSummaryResponse>("summarize_crash", {
+        text: crashText,
+        modNames: result?.modNames ?? [],
+      });
+      setCrashResult(response);
+    } catch (error) {
+      setCrashResult(null);
+      setCrashError(`Analiz yapılamadı: ${error}`);
+    } finally {
+      setCrashBusy(false);
+    }
+  }
+
+  async function saveAi() {
+    try {
+      await onSaveAi(endpoint.trim(), model.trim(), apiKey.trim());
+      setSaveMsg("Kaydedildi");
+      window.setTimeout(() => setSaveMsg(null), 2000);
+    } catch (error) {
+      setSaveMsg(`Kaydedilemedi: ${error}`);
+    }
+  }
+
+  return (
+    <section className="w-full rounded-xl border border-line bg-card p-6">
+      <div>
+        <h2 className="text-base font-medium text-slate-100">AI Log / Yama Notu</h2>
+        <p className="mt-1 text-sm text-slate-400">
+          Yerel kurallarla çalışır. AI bağlantısı yapılandırılırsa (OpenAI/EVREN uyumlu
+          uç nokta) istekler oraya gider; yoksa kurallar kullanılır.
+        </p>
+      </div>
+
+      {/* Yama notu */}
+      <div className="mt-5">
+        <div className="flex items-start justify-between gap-4">
+          <h3 className="text-sm font-medium text-slate-300">Yama Notu</h3>
+          <div className="flex shrink-0 gap-2">
+            <button
+              type="button"
+              onClick={() => void makeChangelog()}
+              disabled={disabled || !result || changelogBusy}
+              className="rounded-lg border border-line bg-base px-4 py-2 text-sm font-medium text-slate-100 transition-colors hover:border-sky-500/60 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {changelogBusy ? "Oluşturuluyor..." : "Yama Notu Oluştur"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void copyChangelog()}
+              disabled={!changelog}
+              className="rounded-lg border border-line px-3 py-2 text-xs text-slate-300 transition-colors hover:border-sky-500/60 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {copyLabel}
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-3">
+          {!result ? (
+            <div className="rounded-lg border border-line bg-base px-4 py-3 text-sm text-slate-400">
+              Önce "Manifest Seç & Kontrol Et" veya "URL'den Kontrol Et" ile değişiklikleri
+              hesaplayın.
+            </div>
+          ) : changelog ? (
+            <div>
+              <p className="text-xs text-slate-400">
+                Kaynak: {changelog.source === "ai" ? "AI" : "yerel kurallar"}
+              </p>
+              {changelog.note && (
+                <p className="mt-1 text-xs text-amber-300">{changelog.note}</p>
+              )}
+              <pre className="mt-2 max-h-64 overflow-auto rounded-lg border border-line bg-base px-4 py-3 font-mono text-xs whitespace-pre-wrap text-slate-200">
+                {changelog.text}
+              </pre>
+            </div>
+          ) : (
+            <p className="text-xs text-slate-400">
+              "Yama Notu Oluştur" ile mevcut değişikliklerden kopyalanabilir Türkçe bir yama
+              notu üretin.
+            </p>
+          )}
+        </div>
+      </div>
+
+      {/* Crash / latest.log analizi */}
+      <div className="mt-5 border-t border-line pt-5">
+        <h3 className="text-sm font-medium text-slate-300">Log / Crash Analizi</h3>
+        <p className="mt-1 text-xs text-slate-400">
+          latest.log veya crash metnini yapıştırın; muhtemel hatalı mod ve çözüm özetlenir.
+        </p>
+        <textarea
+          value={crashText}
+          onChange={(event) => setCrashText(event.target.value)}
+          rows={5}
+          placeholder="[21:00:00] [main/ERROR] ..."
+          disabled={disabled || crashBusy}
+          className="mt-2 w-full rounded-lg border border-line bg-base px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
+        />
+        <div className="mt-2 flex justify-end">
+          <button
+            type="button"
+            onClick={() => void analyzeCrash()}
+            disabled={disabled || crashBusy || !crashText.trim()}
+            className="rounded-lg border border-line bg-base px-4 py-2 text-sm font-medium text-slate-100 transition-colors hover:border-sky-500/60 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {crashBusy ? "Analiz ediliyor..." : "Log Analiz Et"}
+          </button>
+        </div>
+
+        {crashError && (
+          <div className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-300">
+            {crashError}
+          </div>
+        )}
+
+        {crashResult && (
+          <div className="mt-3 space-y-2 rounded-lg border border-line bg-base px-4 py-3">
+            <p className="text-xs text-slate-400">
+              Kaynak: {crashResult.source === "ai" ? "AI" : "yerel kurallar"}
+            </p>
+            {crashResult.note && <p className="text-xs text-amber-300">{crashResult.note}</p>}
+            {crashResult.suspectMod && (
+              <p className="text-sm text-slate-100">
+                Muhtemel hatalı mod:{" "}
+                <span className="font-mono text-sky-300">{crashResult.suspectMod}</span>
+              </p>
+            )}
+            <pre className="max-h-48 overflow-auto font-mono text-xs whitespace-pre-wrap text-slate-300">
+              {crashResult.summary}
+            </pre>
+            {crashResult.advice && (
+              <p className="text-sm text-emerald-300">Çözüm: {crashResult.advice}</p>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* AI bağlantısı (isteğe bağlı) */}
+      <details className="mt-5 rounded-lg border border-line bg-base px-4 py-3">
+        <summary className="cursor-pointer text-sm text-slate-300">
+          AI bağlantısı (isteğe bağlı)
+        </summary>
+        <div className="mt-3 space-y-2">
+          <input
+            type="url"
+            value={endpoint}
+            onChange={(event) => setEndpoint(event.target.value)}
+            placeholder="https://api.openai.com/v1"
+            disabled={disabled}
+            className="w-full rounded-lg border border-line bg-card px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
+          />
+          <input
+            type="text"
+            value={model}
+            onChange={(event) => setModel(event.target.value)}
+            placeholder="Model (ör. gpt-4o-mini)"
+            disabled={disabled}
+            className="w-full rounded-lg border border-line bg-card px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
+          />
+          <input
+            type="password"
+            value={apiKey}
+            onChange={(event) => setApiKey(event.target.value)}
+            placeholder="API anahtarı (yerel sunucularda boş bırakılabilir)"
+            disabled={disabled}
+            className="w-full rounded-lg border border-line bg-card px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
+          />
+          <div className="flex items-center justify-end gap-2">
+            {saveMsg && <span className="text-xs text-slate-400">{saveMsg}</span>}
+            <button
+              type="button"
+              onClick={() => void saveAi()}
+              disabled={disabled}
+              className="rounded-lg border border-line px-3 py-1.5 text-xs text-slate-300 transition-colors hover:border-sky-500/60 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Kaydet
+            </button>
+          </div>
+        </div>
+      </details>
+    </section>
+  );
+}
+
 

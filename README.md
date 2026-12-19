@@ -147,6 +147,33 @@ Eşitleme tek dosya hatasında durmaz; diğer dosyalara devam eder. Özet dört 
 `failed` veya `remaining` boş değilse arayüz **Kalanları Tekrar Dene** butonu gösterir; bu buton
 aynı eşitlemeyi yeniden çalıştırır (hash'i tutan dosyalar `unchanged` olduğu için tekrar inmez).
 
+## Side filtresi
+
+Manifest'teki `side` alanı (`client` | `server` | `both`, boşsa `both`) kullanılarak
+**"Sadece client/both modları göster"** seçeneği (varsayılan açık) sunucuya özel modları
+karşılaştırma ve eşitlemeden çıkarır; atlanan dosyalar arayüzde uyarı olarak listelenir.
+
+## İşlem günlüğü
+
+İşlem/hata kayıtları `%APPDATA%\com.modsyncer.app\sync.log` dosyasına yazılır:
+
+- Biçim: `[YYYY-MM-DD HH:MM:SS UTC] SEVIYE mesaj` (`INFO` / `WARN` / `ERROR`)
+- 512 KB sınırı: aşılınca dosya `sync.log.1`'e döndürülür (tek yedek + yeni dosya)
+- Arayüzdeki **Kayıtlar** kartı son satırları gösterir; **Log Klasörünü Aç** klasörü açar
+
+## AI Log / Yama Notu
+
+`src-tauri/src/ai.rs` iki yetenek sunar; ikisi de API anahtarı olmadan **yerel kurallarla** çalışır:
+
+- **Yama Notu**: mevcut diff'ten kopyalanabilir Türkçe özet (eklenecek/güncellenecek/kaldırılacak)
+  + uyarılar (kütüphane gibi görünen modların silinmesi, aynı modun iki sürümü, atlanan sunucu modları)
+- **Log / Crash Analizi**: yapıştırılan `latest.log`/crash metninden muhtemel hatalı mod
+  (dosya adı kelime eşleşmesi) ve çözüm önerisi (OutOfMemory, eksik bağımlılık, duplicate, vb.)
+
+İsteğe bağlı AI bağlantısı: **AI bağlantısı** bölümünden OpenAI/EVREN uyumlu bir uç nokta girilirse
+(`/v1/chat/completions`), istekler oraya gider; istek başarısız olursa otomatik olarak yerel
+kurallara düşülür ve uyarı notu gösterilir.
+
 ## Durum
 
 - [x] Adım 1: Temel iskelet + koyu tema
@@ -154,3 +181,4 @@ aynı eşitlemeyi yeniden çalıştırır (hash'i tutan dosyalar `unchanged` old
 - [x] Adım 3: `manifest.json` şeması + SHA-256 diff motoru
 - [x] Adım 4: Güvenli indirme/silme, ilerleme ve iptal
 - [x] Adım 5: URL'den manifest, tekrar deneme akışı, release paketleme
+- [x] Adım 6: AI log/yama notu yardımcısı, side filtresi, sync.log

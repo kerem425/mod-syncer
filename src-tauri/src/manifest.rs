@@ -34,7 +34,7 @@ pub struct ManifestMod {
 }
 
 /// Diff listelerindeki tek bir satır.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffEntry {
     pub file_name: String,
@@ -43,7 +43,7 @@ pub struct DiffEntry {
 }
 
 /// Karşılaştırma sonucu: dört liste.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Diff {
     /// Manifest'te var, yerelde yok.
@@ -57,7 +57,7 @@ pub struct Diff {
 }
 
 /// Komutlardan dönen sonuç: manifest bilgisi + diff.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompareResult {
     pub name: String,
@@ -65,18 +65,58 @@ pub struct CompareResult {
     pub minecraft_version: String,
     pub loader: String,
     pub diff: Diff,
+    /// Side filtresi nedeniyle atlanan sunucuya özel modlar.
+    #[serde(default)]
+    pub skipped_server_mods: Vec<String>,
+    /// Manifest'teki tüm mod dosya adları (AI log analizi için).
+    #[serde(default)]
+    pub mod_names: Vec<String>,
 }
 
 impl CompareResult {
-    pub fn new(manifest: Manifest, diff: Diff) -> Self {
+    pub fn new(manifest: Manifest, diff: Diff, skipped_server_mods: Vec<String>) -> Self {
+        let mod_names = manifest.mods.iter().map(|m| m.file_name.clone()).collect();
         Self {
             name: manifest.name,
             version: manifest.version,
             minecraft_version: manifest.minecraft_version,
             loader: manifest.loader,
             diff,
+            skipped_server_mods,
+            mod_names,
         }
     }
+}
+
+/// Modun `side` alanı: "client" | "server" | "both" (boş/eksikse "both").
+pub fn mod_side(item: &ManifestMod) -> String {
+    match item.side.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+        Some(side) if side == "client" || side == "server" || side == "both" => side,
+        _ => "both".to_string(),
+    }
+}
+
+/// `include_server_only` false ise `side = "server"` modları manifest'ten çıkarır.
+/// (manifest kopyası, atlanan dosya adları) döner.
+pub fn filter_manifest_for_side(
+    manifest: &Manifest,
+    include_server_only: bool,
+) -> (Manifest, Vec<String>) {
+    let mut filtered = manifest.clone();
+    if include_server_only {
+        return (filtered, Vec::new());
+    }
+
+    let mut skipped = Vec::new();
+    filtered.mods.retain(|item| {
+        if mod_side(item) == "server" {
+            skipped.push(item.file_name.clone());
+            false
+        } else {
+            true
+        }
+    });
+    (filtered, skipped)
 }
 
 /// Proje kökündeki örnek manifest (derlemeye gömülür, her zaman erişilebilir).
@@ -428,6 +468,57 @@ mod tests {
         let with_bom = format!("\u{feff}{SAMPLE_MANIFEST}");
         let sample = parse_manifest(&with_bom).unwrap();
         assert_eq!(sample.mods.len(), 5);
+    }
+
+    #[test]
+    fn side_filtresi_sunucuya_ozel_modlari_atar() {
+        let make = |name: &str, side: Option<&str>| ManifestMod {
+            file_name: name.to_string(),
+            sha256: "a".repeat(64),
+            size: 1,
+            url: "https://example.com/x.jar".to_string(),
+            side: side.map(|s| s.to_string()),
+        };
+        let manifest = Manifest {
+            name: "Test".to_string(),
+            version: "1.0.0".to_string(),
+            minecraft_version: "1.21.1".to_string(),
+            loader: "neoforge".to_string(),
+            mods: vec![
+                make("client-mod.jar", Some("client")),
+                make("server-mod.jar", Some("server")),
+                make("both-mod.jar", Some("both")),
+                make("side-yok.jar", None),
+                make("server-buyuk.JAR", Some(" SERVER ")),
+            ],
+        };
+
+        // Varsayılan: client/both (sunucuya özel modlar atlanır)
+        let (filtered, skipped) = filter_manifest_for_side(&manifest, false);
+        let names: Vec<&str> = filtered.mods.iter().map(|m| m.file_name.as_str()).collect();
+        assert_eq!(names, vec!["client-mod.jar", "both-mod.jar", "side-yok.jar"]);
+        assert_eq!(skipped, vec!["server-mod.jar", "server-buyuk.JAR"]);
+
+        // Tümü dahil edilirse hiçbir şey atlanmaz
+        let (all, skipped_none) = filter_manifest_for_side(&manifest, true);
+        assert_eq!(all.mods.len(), 5);
+        assert!(skipped_none.is_empty());
+    }
+
+    #[test]
+    fn mod_side_varsayilani_both() {
+        let mut item = ManifestMod {
+            file_name: "x.jar".to_string(),
+            sha256: "a".repeat(64),
+            size: 1,
+            url: String::new(),
+            side: None,
+        };
+        assert_eq!(mod_side(&item), "both");
+        item.side = Some("Client".to_string());
+        assert_eq!(mod_side(&item), "client");
+        item.side = Some("bilinmeyen".to_string());
+        assert_eq!(mod_side(&item), "both");
     }
 
     #[test]
